@@ -34,7 +34,8 @@ const PERMISSIONS = [
     ['attendance_edit', 'Davomatni qo\'lda belgilash'],
     ['reports', 'Hisobot va Excel eksport'],
     ['attendance_permit', 'Kechikishga ruxsat berish (ish boshlanishini surish)'],
-    ['attendance_delete', 'Davomat yozuvini o\'chirish']] },
+    ['attendance_delete', 'Davomat yozuvini o\'chirish'],
+    ['absence_permit', 'Ishga kelmaslikka ruxsat berish (sanadan-sanagacha)']] },
   { group: 'Vazifalar', icon: 'clipboard', items: [
     ['tasks_view', 'Vazifa va bildirishnomalarni ko\'rish'],
     ['tasks_manage', 'Vazifa yaratish / tahrirlash / o\'chirish']] },
@@ -44,7 +45,8 @@ const PERMISSIONS = [
     ['branches', 'Filiallarni boshqarish'],
     ['penalty_settings', 'Jarima va intizom sozlamalari'],
     ['staff_freeze', 'Muzlatish: chegara belgilash va muzlatishdan chiqarish'],
-    ['penalty_cancel', 'Berilgan jarima va intizomiy choralarni bekor qilish']] }
+    ['penalty_cancel', 'Berilgan jarima va intizomiy choralarni bekor qilish'],
+    ['penalty_manual', 'Navbatdan tashqari jarima va kelmaganlarga jarima yozish']] }
 ];
 const PERMISSION_KEYS = PERMISSIONS.flatMap(g => g.items.map(i => i[0]));
 
@@ -89,6 +91,9 @@ const SERVER_ERRORS = {
   FROZEN: 'Profilingiz muzlatilgan. Rahbariyatga murojaat qiling.',
   BAD_LIMIT: 'Chegara noto\'g\'ri.',
   NEED_COMMENT: 'Izoh yozish majburiy.',
+  BAD_AMOUNT: 'Summani to\'g\'ri kiriting (0 dan katta).',
+  BAD_RANGE: 'Sanalar oralig\'i noto\'g\'ri (ko\'pi bilan 1 yil).',
+  DAY_NOT_OVER: 'Bu kun hali tugamagan — kelmaganlar 23:30 dan keyin hisoblanadi.',
   BAD_TIME: 'Vaqtni to\'g\'ri kiriting (SS:DD).',
   PAST_DATE: 'O\'tgan kunga ruxsat berib bo\'lmaydi.',
   NO_SHIFT_DAY: 'Bu kunga xodimga smena belgilanmagan.',
@@ -155,7 +160,7 @@ function initialsOf(name) { return String(name || '?').split(' ').filter(Boolean
 // ============================================================
 // STATE
 // ============================================================
-const APP_VERSION = 'upg 24';
+const APP_VERSION = 'upg 25';
 let currentUser = null;
 let staffList = [], branches = [], tasks = [], attendances = [], admins = [];
 let penaltySettings = null;
@@ -179,7 +184,8 @@ const LINE_ICONS = [
   [/^Kechikish:/, 'timer'], [/^Hisob:/, 'banknote'], [/^Intizomiy chora/, 'scale'], [/bo'yicha:/, 'bar-chart'],
   [/^(Izoh|Ruxsat izohi)/, 'file-text'], [/^Sabab/, 'message'], [/^(Ruxsat berdi|O'chirdi|Bekor qildi)/, 'user'],
   [/^Qo'lda/, 'pen-line'], [/^Bekor qilindi/, 'x-circle'], [/bekor qilindi\.?$/, 'check-circle'],
-  [/almashtirildi/, 'repeat'], [/surildi$/, 'clock'], [/— (Keldim|Ketdim)/, 'calendar']
+  [/almashtirildi/, 'repeat'], [/surildi$/, 'clock'], [/— (Keldim|Ketdim)/, 'calendar'],
+  [/^Smena:/, 'clock'], [/^Belgiladi/, 'user'], [/qayd etilmagan/, 'x-circle'], [/^(Bu kunlarda|Sababli bo'lsa)/, 'info']
 ];
 function richText(text) {
   return noEmoji(text).split('\n').map(line => {
@@ -582,8 +588,8 @@ function updateProfileDisplay() {
 // Bo'lim (sahifa) ruxsatlari
 const PAGE_ACCESS = {
   dashboard: () => canAny('dashboard', 'dashboard_late', 'dashboard_absent', 'dashboard_penalties'),
-  attendance: () => canAny('attendance', 'attendance_edit', 'reports', 'attendance_permit', 'attendance_delete'),
-  tasks: () => !isAdminUser() || canAny('tasks_view', 'tasks_manage'),
+  attendance: () => canAny('attendance', 'attendance_edit', 'reports', 'attendance_permit', 'attendance_delete', 'absence_permit'),
+  tasks: () => !isAdminUser() || canAny('tasks_view', 'tasks_manage', 'penalty_manual'),
   admin: () => isSuper() || canAny('staff_view', 'staff_manage', 'branches', 'penalty_settings', 'staff_freeze'),
   myattend: () => !isAdminUser(),
   settings: () => true
@@ -605,7 +611,11 @@ function setupUI(keepPage) {
   show('att-tab-report', can('reports'));
   show('att-tab-late', can('attendance'));
   show('att-tab-issues', can('attendance'));
-  show('att-tab-permits', can('attendance_permit'));
+  show('att-tab-permits', canAny('attendance_permit', 'absence_permit'));
+  show('permits-late-sec', can('attendance_permit'));
+  show('permits-absence-sec', can('absence_permit'));
+  show('btn-add-fine', can('penalty_manual'));
+  show('btn-run-absences', can('penalty_manual'));
   show('btn-add-staff', can('staff_manage'));
   show('adm-tab-staff', canAny('staff_view', 'staff_manage'));
   show('adm-tab-branches', can('branches'));
@@ -1072,7 +1082,13 @@ async function refreshMyAttendance() {
   try {
     const pm = must(await sb.from('attendance_permits').select('allowed_until, comment')
       .eq('staff_id', currentUser.id).eq('permit_date', n.dateStr).eq('cancelled', false).maybeSingle());
-    if (pm && pb) {
+    const ab = must(await sb.from('absence_permits').select('date_from, date_to, comment')
+      .eq('staff_id', currentUser.id).eq('cancelled', false).lte('date_from', n.dateStr).gte('date_to', n.dateStr).limit(1)) || [];
+    if (ab.length && pb) {
+      const to = String(ab[0].date_to).split('-').reverse().join('.');
+      pb.innerHTML = `${ic('calendar')} Sizga ${esc(to)} gacha ishga kelmaslikka ruxsat berilgan. Izoh: ${esc(ab[0].comment)}`;
+      pb.style.display = '';
+    } else if (pm && pb) {
       pb.innerHTML = `${ic('clock')} Bugun sizga ${esc(String(pm.allowed_until).slice(0, 5))} gacha kelishga ruxsat berilgan. Izoh: ${esc(pm.comment)}`;
       pb.style.display = '';
     } else if (pb) pb.style.display = 'none';
@@ -1361,7 +1377,7 @@ function switchAttTab(tab) {
   if (tab === 'checkin') loadAttendance().catch(e => showToast(errMsg(e), 4000));
   if (tab === 'report') { populateReportBranch(); loadReport(); }
   if (tab === 'late') loadLate().catch(e => showToast(errMsg(e), 4000));
-  if (tab === 'permits') renderPermits();
+  if (tab === 'permits') renderPermitsTab();
   if (tab === 'issues') {
     const di = document.getElementById('issues-date');
     if (di && !di.value) di.value = uzNow().dateStr;
@@ -1388,7 +1404,8 @@ function parseShifts(raw) {
 }
 
 // Kelmaganlar va Ketdim qilmaganlar (Muammoli tab va Dashboard uchun umumiy hisob)
-function computeIssues(dateStr, records) {
+// absences — shu kunni qamragan "kelmaslikka ruxsat"lar (fetchDayAbsences)
+function computeIssues(dateStr, records, absences = []) {
   const dowLocal = uzParts(new Date(`${dateStr}T12:00:00+05:00`)).dow;
   const nowLocal = uzNow();
   const isToday = dateStr === nowLocal.dateStr;
@@ -1397,6 +1414,7 @@ function computeIssues(dateStr, records) {
   const toMin = hm => { const [h, m] = hm.split(':').map(Number); return h * 60 + m; };
   const notCome = [];   // kelmagan
   const notClosed = []; // tugatmagan (checkin bor, checkout yo'q va smena+1soat o'tgan)
+  const excused = [];   // kelmaslikka ruxsati bor
 
   staffList.forEach(st => {
     if (st.frozen) return; // muzlatilgan xodim ishga kelishi kutilmaydi
@@ -1410,6 +1428,8 @@ function computeIssues(dateStr, records) {
 
     const myRecs = records.filter(r => r.staff_id === st.id);
     if (!myRecs.some(r => r.type === 'checkin')) {
+      const ab = absences.find(a => a.staff_id === st.id);
+      if (ab) { excused.push({ name: st.name, comment: ab.comment }); return; }
       // KELMAGAN: o'tgan kun bo'lsa, yoki bugun eng erta smena boshlangan bo'lsa
       const earliestStart = Math.min(...todayShifts.map(sh => toMin(sh.start)));
       if (!isToday || nowMin >= earliestStart) {
@@ -1429,10 +1449,18 @@ function computeIssues(dateStr, records) {
     const deadline = new Date(last.time).getTime() + (dur + 60) * 60000;
     if (nowMs >= deadline) notClosed.push({ name: st.name, branch: last.branch_name || '', checkinTime: lp });
   });
-  return { notCome, notClosed };
+  return { notCome, notClosed, excused };
 }
 
-function issuesHtml({ notCome, notClosed }) {
+// Berilgan kunni qamragan (bekor qilinmagan) kelmaslikka ruxsatlar
+async function fetchDayAbsences(dateStr) {
+  try {
+    return must(await sb.from('absence_permits').select('staff_id, comment, date_from, date_to')
+      .lte('date_from', dateStr).gte('date_to', dateStr).eq('cancelled', false)) || [];
+  } catch (e) { return []; } // ruxsat bo'lmasa — oddiy hisob
+}
+
+function issuesHtml({ notCome, notClosed, excused = [] }) {
   const row = (left, right) => `<div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-top:1px solid var(--glass-border);">
   <span style="font-weight:600;">${left}</span>
   <span style="font-size:12px;color:var(--text2);">${right}</span>
@@ -1446,7 +1474,9 @@ function issuesHtml({ notCome, notClosed }) {
       : none('Kelmaganlar yo\'q')}</div>
 <div class="card">${head('alert-triangle', 'var(--yellow)', 'Ketdim qilmaganlar', notClosed.length)}${notClosed.length
       ? notClosed.map(x => row(esc(x.name), `Keldi: ${pad2(x.checkinTime.hour)}:${pad2(x.checkinTime.minute)} • Ketdim yo'q`)).join('')
-      : none('Hammasi Ketdim qilgan')}</div>`;
+      : none('Hammasi Ketdim qilgan')}</div>
+${excused.length ? `<div class="card" style="margin-top:14px;">${head('calendar', 'var(--accent)', 'Ruxsat bilan kelmaganlar', excused.length)}${
+      excused.map(x => row(esc(x.name), esc(x.comment))).join('')}</div>` : ''}`;
 }
 
 async function renderIssues() {
@@ -1454,8 +1484,8 @@ async function renderIssues() {
   box.innerHTML = `<div style="text-align:center;padding:20px;color:var(--text2);">Hisoblanmoqda...</div>`;
   const dateStr = document.getElementById('issues-date').value || uzNow().dateStr;
   try {
-    const records = await fetchDayAttendance(dateStr);
-    box.innerHTML = issuesHtml(computeIssues(dateStr, records));
+    const [records, absences] = await Promise.all([fetchDayAttendance(dateStr), fetchDayAbsences(dateStr)]);
+    box.innerHTML = issuesHtml(computeIssues(dateStr, records, absences));
   } catch (e) {
     box.innerHTML = '';
     showToast(errMsg(e), 4000);
@@ -1507,14 +1537,15 @@ async function renderDashboard() {
   show('dash-pen-card', showPen);
   show('dash-empty', !(showStats || showLate || showAbsent || showPen));
   try {
-    const [records, pens] = await Promise.all([
+    const [records, pens, absences] = await Promise.all([
       (showStats || showLate || showAbsent) ? fetchDayAttendance(dateStr) : [],
-      showPen ? fetchMonthPenalties(dateStr) : []
+      showPen ? fetchMonthPenalties(dateStr) : [],
+      (showStats || showAbsent) ? fetchDayAbsences(dateStr) : []
     ]);
     if (seq !== _dashSeq) return; // sana o'zgargan — eski javobni tashlaymiz
     const checkins = records.filter(r => r.type === 'checkin');
     const lateRecs = checkins.filter(r => r.late_minutes > 0);
-    const issues = (showStats || showAbsent) ? computeIssues(dateStr, records) : null;
+    const issues = (showStats || showAbsent) ? computeIssues(dateStr, records, absences) : null;
 
     if (showStats) {
       const keyOf = r => r.staff_id || r.staff_name;
@@ -1566,9 +1597,11 @@ function renderDashPenalties(allPens, dateStr) {
   const byStaff = {};
   pens.forEach(p => {
     const k = p.staff_id || p.staff_name;
-    const s = byStaff[k] = byStaff[k] || { name: p.staff_name, days: new Set(), sec: 0, fines: [], levels: {} };
-    s.days.add(uzParts(new Date(p.late_at)).dateStr);
-    s.sec += Number(p.late_seconds || 0);
+    const s = byStaff[k] = byStaff[k] || { name: p.staff_name, days: new Set(), sec: 0, fines: [], levels: {}, absent: 0, manual: 0 };
+    const src = p.source || 'late';
+    if (src === 'late') { s.days.add(uzParts(new Date(p.late_at)).dateStr); s.sec += Number(p.late_seconds || 0); }
+    if (src === 'absence') s.absent++;
+    if (src === 'manual') s.manual++;
     if (p.kind === 'fine') s.fines.push(p);
     if (p.level) s.levels[p.level] = (s.levels[p.level] || 0) + 1;
   });
@@ -1576,7 +1609,8 @@ function renderDashPenalties(allPens, dateStr) {
   const cell = 'padding:8px 4px;border-bottom:1px solid var(--card-border);';
 
   document.getElementById('dash-pen-card').innerHTML = `
-<div style="font-weight:700;font-size:14px;margin-bottom:12px;display:flex;align-items:center;gap:6px;">${ic('banknote')} Jarima va intizom — ${MONTHS_UZ[m - 1]} ${y}</div>
+<div style="font-weight:700;font-size:14px;margin-bottom:12px;display:flex;align-items:center;gap:6px;">${ic('banknote')} Jarima va intizom — ${MONTHS_UZ[m - 1]} ${y}
+  ${can('penalty_manual') ? `<button class="btn btn-sm btn-secondary" style="margin-left:auto;" onclick="openManualFine()">+ Jarima</button>` : ''}</div>
 <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px;">
   <div style="text-align:center;padding:10px;border-radius:12px;background:var(--inset-bg);box-shadow:var(--shadow-in);">
     <div style="font-size:16px;font-weight:800;color:var(--red);">${sumByCur(fines)}</div>
@@ -1600,10 +1634,14 @@ ${staffRows.length ? `<div style="overflow-x:auto;"><table style="width:100%;bor
   </tr></thead>
   <tbody>${staffRows.map(s => `<tr>
     <td style="${cell}font-weight:600;">${esc(s.name || '-')}</td>
-    <td style="${cell}text-align:right;">${s.days.size}</td>
-    <td style="${cell}text-align:right;">${fmtLate(s.sec)}</td>
-    <td style="${cell}text-align:right;">${s.fines.length ? sumByCur(s.fines) : '—'}</td>
-    <td style="${cell}">${Object.entries(s.levels).map(([l, n]) => `${ic(LEVEL_ICONS[l])}${n}`).join(' ') || '—'}</td>
+    <td style="${cell}text-align:right;">${s.days.size || '—'}</td>
+    <td style="${cell}text-align:right;white-space:nowrap;">${s.sec ? fmtLate(s.sec) : '—'}</td>
+    <td style="${cell}text-align:right;white-space:nowrap;">${s.fines.length ? sumByCur(s.fines) : '—'}</td>
+    <td style="${cell}">${[
+        ...Object.entries(s.levels).map(([l, n]) => `<span title="${LEVEL_LABELS[l]}">${ic(LEVEL_ICONS[l])}${n}</span>`),
+        s.absent ? `<span title="Ishga kelmagan">${ic('x-circle')}${s.absent}</span>` : '',
+        s.manual ? `<span title="Navbatdan tashqari">${ic('pen-line')}${s.manual}</span>` : ''
+      ].filter(Boolean).join(' ') || '—'}</td>
   </tr>`).join('')}</tbody>
 </table></div>` : `<div style="font-size:13px;color:var(--text3);padding:6px 0;">${ic('check-circle')} Bu oyda jarima va intizomiy choralar yo'q</div>`}
 ${allPens.length ? `<details style="margin-top:12px;"${can('penalty_cancel') ? ' open' : ''}>
@@ -1617,11 +1655,19 @@ function penaltyWhat(p) {
   return `${ic(LEVEL_ICONS[p.level] || 'scale')} ${LEVEL_LABELS[p.level] || 'Intizom'}`;
 }
 
+const SOURCE_LABELS = { late: 'Kechikish', absence: 'Ishga kelmagan', manual: 'Navbatdan tashqari' };
+function penaltySourceLine(p) {
+  const src = p.source || 'late';
+  if (src === 'absence') return `${ic('x-circle')} Ishga kelmagan • ${p.absence_date ? esc(String(p.absence_date).split('-').reverse().join('.')) : fmtUzDate(p.late_at)}`;
+  if (src === 'manual') return `${ic('pen-line')} Navbatdan tashqari • ${fmtUzDateTime(p.late_at)} • ${esc(p.reason || '')}${p.created_by ? ' (' + esc(p.created_by) + ')' : ''}`;
+  return `${ic('timer')} Kechikish • ${fmtUzDateTime(p.late_at)} • +${fmtLate(p.late_seconds)}`;
+}
+
 function penaltyRowHtml(p) {
   return `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 0;border-top:1px solid var(--glass-border);${p.cancelled ? 'opacity:0.6;' : ''}">
   <div style="min-width:0;">
     <div style="font-weight:600;${p.cancelled ? 'text-decoration:line-through;' : ''}">${esc(p.staff_name || '-')} — ${penaltyWhat(p)}</div>
-    <div style="font-size:11px;color:var(--text2);">${fmtUzDateTime(p.late_at)} • +${fmtLate(p.late_seconds)}</div>
+    <div style="font-size:11px;color:var(--text2);">${penaltySourceLine(p)}</div>
     ${p.cancelled ? `<div style="font-size:11px;color:var(--text3);">${ic('x-circle')} Bekor qilingan: ${esc(p.cancelled_by || '')}${p.cancelled_at ? ', ' + fmtUzDateTime(p.cancelled_at) : ''} — ${esc(p.cancel_reason || '')}</div>` : ''}
   </div>
   ${!p.cancelled && can('penalty_cancel') ? `<button class="btn btn-sm btn-danger" style="flex-shrink:0;" onclick="openCancelPenalty('${esc(p.id)}')">Bekor qilish</button>` : ''}
@@ -1675,6 +1721,137 @@ async function confirmDeleteAttendance(btn) {
 // KECHIKISHGA RUXSAT ("attendance_permit" ruxsati)
 // ============================================================
 const DOW_UZ = ['Yakshanba', 'Dushanba', 'Seshanba', 'Chorshanba', 'Payshanba', 'Juma', 'Shanba'];
+
+async function renderPermitsTab() {
+  if (can('absence_permit')) renderAbsences();
+  if (can('attendance_permit')) renderPermits();
+}
+
+// ============================================================
+// ISHGA KELMASLIKKA RUXSAT ("absence_permit" ruxsati)
+// ============================================================
+const fmtDateStr = d => String(d).split('-').reverse().join('.');
+
+async function renderAbsences() {
+  const box = document.getElementById('absence-list');
+  box.innerHTML = `<div style="text-align:center;padding:20px;color:var(--text2);">Yuklanmoqda...</div>`;
+  const from = uzParts(new Date(tashkentDayStart(uzNow().dateStr).getTime() - 30 * 864e5)).dateStr;
+  let list = [];
+  try {
+    list = must(await sb.from('absence_permits').select('*').gte('date_to', from)
+      .order('date_from', { ascending: false }).order('created_at', { ascending: false })) || [];
+  } catch (e) { box.innerHTML = ''; showToast(errMsg(e), 4000); return; }
+  box.innerHTML = list.length ? list.map(ap => {
+    const days = Math.round((new Date(ap.date_to) - new Date(ap.date_from)) / 864e5) + 1;
+    return `<div class="card" style="display:flex;align-items:center;gap:12px;${ap.cancelled ? 'opacity:0.55;' : ''}">
+<div style="flex:1;min-width:0;">
+  <div style="font-weight:700;font-size:14px;${ap.cancelled ? 'text-decoration:line-through;' : ''}">${esc(ap.staff_name || '-')}</div>
+  <div style="font-size:12px;color:var(--text2);">${ic('calendar')} ${fmtDateStr(ap.date_from)}${ap.date_to !== ap.date_from ? ' – ' + fmtDateStr(ap.date_to) : ''} • ${days} kun</div>
+  <div style="font-size:12px;color:var(--text2);">${ic('file-text')} ${esc(ap.comment)}</div>
+  <div style="font-size:11px;color:var(--text3);">${ic('user')} ${esc(ap.created_by || '')}${ap.cancelled ? ` • ${ic('x-circle')} bekor qilingan (${esc(ap.cancelled_by || '')})` : ''}</div>
+</div>
+${!ap.cancelled ? `<button class="btn btn-sm btn-danger" onclick="cancelAbsence('${esc(ap.id)}')">Bekor</button>` : ''}
+</div>`;
+  }).join('') : `<div class="empty"><div class="empty-icon">${ic('calendar')}</div><h3>Kelmaslikka ruxsatlar yo'q</h3></div>`;
+}
+
+function openAbsenceModal() {
+  const sel = document.getElementById('ab-staff');
+  sel.innerHTML = '<option value="">Xodimni tanlang</option>' + staffList.filter(s => !s.frozen)
+    .map(s => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('');
+  const today = uzNow().dateStr;
+  document.getElementById('ab-from').value = today;
+  document.getElementById('ab-to').value = today;
+  document.getElementById('ab-comment').value = '';
+  updateAbsenceHint();
+  openModal('modal-absence');
+}
+
+function updateAbsenceHint() {
+  const f = document.getElementById('ab-from').value, t2 = document.getElementById('ab-to').value;
+  const hint = document.getElementById('ab-hint');
+  if (!f || !t2) { hint.textContent = ''; return; }
+  const days = Math.round((new Date(t2) - new Date(f)) / 864e5) + 1;
+  hint.innerHTML = days < 1 ? `<span style="color:var(--red);">${ic('alert-triangle')} Tugash sanasi boshlanishidan oldin bo'lmasin</span>`
+    : `${days} kun. Bu kunlarda xodim kelmagan hisoblanmaydi; allaqachon yozilgan kelmaganlik jarimalari bekor qilinadi.`;
+}
+
+async function saveAbsence(btn) {
+  const staffId = document.getElementById('ab-staff').value;
+  const from = document.getElementById('ab-from').value, to = document.getElementById('ab-to').value;
+  const comment = document.getElementById('ab-comment').value.trim();
+  if (!staffId || !from || !to) { showToast('Xodim va sanalarni tanlang'); return; }
+  if (to < from) { showToast(SERVER_ERRORS.BAD_RANGE); return; }
+  if (!comment) { showToast(SERVER_ERRORS.NEED_COMMENT); document.getElementById('ab-comment').focus(); return; }
+  const restore = btnLoading(btn);
+  let res = null;
+  const ok = await run(t('save') + '...', async () => {
+    res = must(await sb.rpc('grant_absence', { p_staff: staffId, p_from: from, p_to: to, p_comment: comment }));
+  });
+  restore();
+  if (!ok) return;
+  closeModal('modal-absence');
+  showToast(`${res.staff_name}: ${res.range} — ruxsat berildi${res.cancelled_penalties ? ` (${res.cancelled_penalties} ta jarima bekor qilindi)` : ''}`, 3500, 'ok');
+  renderAbsences();
+}
+
+async function cancelAbsence(id) {
+  if (!await confirmDialog('Ruxsat bekor qilinsinmi?', 'Qolgan kunlar odatdagidek hisoblanadi. Xodimga xabar yuboriladi.')) return;
+  const ok = await run(t('save') + '...', async () => { must(await sb.rpc('cancel_absence', { p_id: id })); });
+  if (!ok) return;
+  showToast('Ruxsat bekor qilindi', 1800, 'ok');
+  renderAbsences();
+}
+
+// ============================================================
+// NAVBATDAN TASHQARI JARIMA va KELMAGANLARNI HISOBLASH ("penalty_manual" ruxsati)
+// ============================================================
+function openManualFine(staffId) {
+  const sel = document.getElementById('mf-staff');
+  sel.innerHTML = '<option value="">Xodimni tanlang</option>' + staffList
+    .map(s => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('');
+  if (staffId) sel.value = staffId;
+  document.getElementById('mf-amount').value = '';
+  document.getElementById('mf-reason').value = '';
+  document.getElementById('mf-currency').textContent = penaltySettings ? `(${penaltySettings.currency})` : '';
+  openModal('modal-manual-fine');
+}
+
+async function saveManualFine(btn) {
+  const staffId = document.getElementById('mf-staff').value;
+  const amount = Number(document.getElementById('mf-amount').value);
+  const reason = document.getElementById('mf-reason').value.trim();
+  if (!staffId) { showToast('Xodimni tanlang'); return; }
+  if (!Number.isFinite(amount) || amount <= 0) { showToast(SERVER_ERRORS.BAD_AMOUNT); return; }
+  if (!reason) { showToast('Sabab yozish majburiy'); document.getElementById('mf-reason').focus(); return; }
+  const st = staffList.find(s => s.id === staffId);
+  if (!await confirmDialog('Jarima belgilansinmi?', `${st ? st.name : ''}: ${fmtMoney(amount)} ${penaltySettings ? penaltySettings.currency : ''}. Sabab: ${reason}`)) return;
+  const restore = btnLoading(btn);
+  let res = null;
+  const ok = await run(t('save') + '...', async () => {
+    res = must(await sb.rpc('add_manual_penalty', { p_staff: staffId, p_amount: amount, p_reason: reason }));
+  });
+  restore();
+  if (!ok) return;
+  closeModal('modal-manual-fine');
+  showToast(`${res.staff_name}: ${fmtMoney(res.amount)} ${res.currency} jarima belgilandi`, 3000, 'ok');
+  loadTasks().catch(() => { });
+  const active = document.querySelector('.page.active');
+  if (active && active.id === 'page-dashboard') renderDashboard();
+}
+
+// O'tgan kun uchun kelmaganlarni hisoblash (avtomatik tekshiruv ishlamagan bo'lsa)
+async function runAbsences(btn) {
+  const dateStr = document.getElementById('issues-date').value || uzNow().dateStr;
+  if (!await confirmDialog('Kelmaganlarga jarima yozilsinmi?', `${fmtDateStr(dateStr)} kuni smenasi bo'lib kelmagan va ruxsati yo'q xodimlarga jarima (yoki Qattiq tanbeh) yoziladi. Allaqachon yozilganlar takrorlanmaydi.`)) return;
+  const restore = btnLoading(btn);
+  let n = 0;
+  const ok = await run('Hisoblanmoqda...', async () => { n = must(await sb.rpc('run_absences', { p_date: dateStr })); });
+  restore();
+  if (!ok) return;
+  showToast(n ? `${n} ta xodimga jarima / chora yozildi` : 'Yangi kelmaganlar topilmadi', 3000, 'ok');
+  renderIssues();
+}
 
 async function renderPermits() {
   const box = document.getElementById('permits-list');
@@ -2432,7 +2609,8 @@ function renderPenaltySettings() {
   document.getElementById('pen-warning').value = s.warning_from;
   document.getElementById('pen-reprimand').value = s.reprimand_from;
   document.getElementById('pen-severe').value = s.severe_from;
-  ['pen-unit', 'pen-amount', 'pen-currency', 'pen-warning', 'pen-reprimand', 'pen-severe']
+  document.getElementById('pen-absence').value = Number(s.absence_amount || 0);
+  ['pen-unit', 'pen-amount', 'pen-currency', 'pen-warning', 'pen-reprimand', 'pen-severe', 'pen-absence']
     .forEach(id => { document.getElementById(id).oninput = updatePenaltyHints; });
   updatePenaltyHints();
 }
@@ -2444,7 +2622,8 @@ function readPenaltyForm() {
     currency: document.getElementById('pen-currency').value.trim().toUpperCase(),
     warning_from: parseInt(document.getElementById('pen-warning').value, 10),
     reprimand_from: parseInt(document.getElementById('pen-reprimand').value, 10),
-    severe_from: parseInt(document.getElementById('pen-severe').value, 10)
+    severe_from: parseInt(document.getElementById('pen-severe').value, 10),
+    absence_amount: Number(document.getElementById('pen-absence').value || 0)
   };
 }
 
@@ -2452,6 +2631,7 @@ function penaltyFormError(f) {
   if (!UNIT_SECONDS[f.unit]) return 'Hisoblash birligini tanlang';
   if (!Number.isFinite(f.amount) || f.amount < 0) return 'Summa 0 yoki undan katta son bo\'lishi kerak';
   if (!f.currency || f.currency.length > 10) return 'Valyutani kiriting (masalan: UZS)';
+  if (!Number.isFinite(f.absence_amount) || f.absence_amount < 0) return 'Kelmaganlik jarimasi 0 yoki undan katta bo\'lishi kerak';
   if (![f.warning_from, f.reprimand_from, f.severe_from].every(Number.isInteger)) return 'Chegaralarni butun son bilan kiriting';
   if (!(f.warning_from >= 2 && f.warning_from < f.reprimand_from && f.reprimand_from < f.severe_from))
     return 'Chegaralar: 2 ≤ Ogohlantirish < Tanbeh < Qattiq tanbeh bo\'lishi kerak';

@@ -192,6 +192,12 @@ alter table staff add column if not exists frozen_late_seconds int;
 alter table staff add column if not exists frozen_limit_minutes int;
 alter table staff add column if not exists late_counter_from timestamptz not null default now();
 alter table penalty_settings add column if not exists freeze_limit_minutes int not null default 1440;
+-- Ishga kelmaganlik uchun jarima summasi (jarima tizimidagi xodimlar uchun; 0 — pul jarimasi yo'q, Qattiq tanbeh)
+alter table penalty_settings add column if not exists absence_amount numeric(14, 2) not null default 0;
+do $$ begin
+  alter table penalty_settings add constraint penalty_absence_amount_ok check (absence_amount >= 0);
+exception when duplicate_object then null;
+end $$;
 do $$ begin
   alter table penalty_settings add constraint penalty_freeze_limit_ok check (freeze_limit_minutes between 1 and 525600);
 exception when duplicate_object then null;
@@ -238,6 +244,35 @@ alter table penalties add column if not exists cancelled_by text;
 alter table penalties add column if not exists cancel_reason text;
 create index if not exists penalties_task_idx on penalties (task_id);
 
+-- Jarima manbasi: late — kechikish, absence — ishga kelmaganlik, manual — navbatdan tashqari (admin belgilagan)
+alter table penalties add column if not exists source text not null default 'late';
+alter table penalties add column if not exists absence_date date;
+alter table penalties add column if not exists reason text;
+alter table penalties add column if not exists created_by text;
+do $$ begin
+  alter table penalties add constraint penalties_source_ok check (source in ('late', 'absence', 'manual'));
+exception when duplicate_object then null;
+end $$;
+-- Bir xodimga bir kun uchun bitta kelmaganlik yozuvi (qayta hisoblash xavfsiz)
+create unique index if not exists penalties_absence_uidx on penalties (staff_id, absence_date) where source = 'absence';
+
+-- Ishga kelmaslikka ruxsat (sanadan-sanagacha). Shu kunlarda xodim "kelmagan" hisoblanmaydi
+create table if not exists absence_permits (
+  id uuid primary key default gen_random_uuid(),
+  staff_id uuid references staff(id) on delete cascade,
+  staff_name text,
+  date_from date not null,
+  date_to date not null,
+  comment text not null,
+  created_by text,
+  created_at timestamptz default now(),
+  cancelled boolean not null default false,
+  cancelled_by text,
+  cancelled_at timestamptz,
+  constraint absence_range_ok check (date_to >= date_from)
+);
+create index if not exists absence_permits_range_idx on absence_permits (staff_id, date_from, date_to);
+
 -- =============================================
 -- RUXSATLAR (multi-permission)
 -- Admin faqat aniq "true" qilib berilgan ruxsatlarga ega. Super Admin — hammasiga.
@@ -249,7 +284,8 @@ language sql immutable as $$
     'attendance', 'attendance_edit', 'reports',
     'tasks_view', 'tasks_manage',
     'staff_view', 'staff_manage', 'branches',
-    'penalty_settings', 'staff_freeze', 'penalty_cancel', 'attendance_permit', 'attendance_delete'
+    'penalty_settings', 'staff_freeze', 'penalty_cancel', 'attendance_permit', 'attendance_delete',
+    'penalty_manual', 'absence_permit'
   ]
 $$;
 
@@ -635,8 +671,8 @@ begin
 
   -- Oy bo'yicha jamlanma (kun / daqiqa / summa kesimida)
   v_month_from := date_trunc('month', v_local) at time zone 'Asia/Tashkent';
-  select count(distinct (late_at at time zone 'Asia/Tashkent')::date),
-         coalesce(sum(late_seconds), 0),
+  select count(distinct (late_at at time zone 'Asia/Tashkent')::date) filter (where source = 'late'),
+         coalesce(sum(late_seconds) filter (where source = 'late'), 0),
          coalesce(sum(amount) filter (where kind = 'fine' and currency = cfg.currency), 0)
     into m_days, m_sec, m_amount
     from penalties
@@ -726,6 +762,194 @@ begin
   end if;
 
   return jsonb_build_object('id', pen.id, 'cancelled', true, 'cancelled_by', v_by);
+end $$;
+
+-- =============================================
+-- NAVBATDAN TASHQARI JARIMA ("penalty_manual" ruxsati) — sabab majburiy
+-- =============================================
+create or replace function public.add_manual_penalty(p_staff uuid, p_amount numeric, p_reason text) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare s staff; cfg penalty_settings; v_by text; v_pen uuid; v_task uuid; v_title text;
+begin
+  if not public.admin_can('penalty_manual') then raise exception 'FORBIDDEN' using errcode = '42501'; end if;
+  p_reason := btrim(coalesce(p_reason, ''));
+  if p_reason = '' then raise exception 'NEED_REASON'; end if;
+  if p_amount is null or p_amount <= 0 or p_amount > 1000000000000 then raise exception 'BAD_AMOUNT'; end if;
+  select * into s from staff where id = p_staff;
+  if not found then raise exception 'NO_STAFF'; end if;
+  select * into cfg from penalty_settings where id = 1;
+  v_by := coalesce((select name from admins where user_id = auth.uid()),
+                   (select name from staff where user_id = auth.uid()), 'Admin');
+
+  insert into penalties (staff_id, staff_name, kind, level, late_seconds, late_minutes, late_at, amount, currency,
+                         source, reason, created_by)
+  values (s.id, s.name, 'fine', null, 0, 0, now(), round(p_amount, 2), cfg.currency, 'manual', left(p_reason, 500), v_by)
+  returning id into v_pen;
+
+  v_title := 'Jarima: ' || fmt_money(round(p_amount, 2)) || ' ' || cfg.currency || ' — navbatdan tashqari';
+  insert into tasks (title, body, type, assigned_to, assigned_name, created_by, replies, done)
+  values (v_title,
+          concat_ws(E'\n',
+            'Kun: ' || to_char(now() at time zone 'Asia/Tashkent', 'DD.MM.YYYY HH24:MI'),
+            'Sabab: ' || left(p_reason, 500),
+            'Belgiladi: ' || v_by),
+          'fine', s.id, s.name, 'system', '[]'::jsonb, false)
+  returning id into v_task;
+  update penalties set task_id = v_task where id = v_pen;
+  return jsonb_build_object('id', v_pen, 'staff_name', s.name, 'amount', round(p_amount, 2), 'currency', cfg.currency, 'title', v_title);
+end $$;
+
+-- =============================================
+-- ISHGA KELMAGANLIK (har kuni 23:30 da avtomatik)
+-- =============================================
+-- Xodimning shu hafta kunidagi smenalari matni ('09:00–18:00, 14:00–16:00') yoki NULL (smena yo'q)
+create or replace function public.shifts_on_day(p_shifts jsonb, p_dow int) returns text
+language plpgsql immutable as $$
+declare arr jsonb := p_shifts; sh jsonb; v text := null;
+begin
+  if arr is null then return null; end if;
+  if jsonb_typeof(arr) = 'string' then arr := (arr #>> '{}')::jsonb; end if;
+  if jsonb_typeof(arr) <> 'array' then return null; end if;
+  for sh in select value from jsonb_array_elements(arr) loop
+    if coalesce(sh ->> 'start', '') !~ '^\d{1,2}:\d{2}' then continue; end if;
+    if jsonb_typeof(sh -> 'days') = 'array' and jsonb_array_length(sh -> 'days') > 0
+       and not exists (select 1 from jsonb_array_elements_text(sh -> 'days') x(d) where btrim(d) = p_dow::text) then
+      continue;
+    end if;
+    v := concat_ws(', ', v, (sh ->> 'start') || coalesce('–' || nullif(sh ->> 'end', ''), ''));
+  end loop;
+  return v;
+end $$;
+
+-- Berilgan kun uchun kelmaganlarni aniqlab, jarima / Qattiq tanbeh yozadi. Qayta chaqirish xavfsiz.
+-- Kelmagan = shu kuni smenasi bor, muzlatilmagan, "Keldim" qilmagan va kelmaslikka ruxsati yo'q.
+create or replace function public.process_absences(p_date date) returns int
+language plpgsql security definer set search_path = public as $$
+declare
+  s staff; cfg penalty_settings; v_cnt int := 0; v_shifts text; v_kind text; v_level text; v_amount numeric;
+  v_pen uuid; v_task uuid; v_title text;
+  v_dow int := extract(dow from p_date)::int;
+  v_at timestamptz := (p_date + time '23:59') at time zone 'Asia/Tashkent';
+  v_dows text[] := array['Yakshanba','Dushanba','Seshanba','Chorshanba','Payshanba','Juma','Shanba'];
+begin
+  select * into cfg from penalty_settings where id = 1;
+  for s in select * from staff where not frozen and created_at < v_at order by name loop
+    v_shifts := public.shifts_on_day(s.shifts, v_dow);
+    continue when v_shifts is null;
+    continue when exists (select 1 from attendance a where a.staff_id = s.id and a.type = 'checkin' and not a.deleted
+                          and (a.time at time zone 'Asia/Tashkent')::date = p_date);
+    continue when exists (select 1 from absence_permits ap where ap.staff_id = s.id and not ap.cancelled
+                          and p_date between ap.date_from and ap.date_to);
+
+    if s.penalty_enabled and cfg.absence_amount > 0 then
+      v_kind := 'fine'; v_level := null; v_amount := cfg.absence_amount;
+    else
+      v_kind := 'discipline'; v_level := 'severe'; v_amount := 0;
+    end if;
+
+    v_pen := null;
+    insert into penalties (staff_id, staff_name, kind, level, late_seconds, late_minutes, late_at, amount, currency,
+                           source, absence_date, reason, created_by)
+    values (s.id, s.name, v_kind, v_level, 0, 0, v_at, v_amount, case when v_kind = 'fine' then cfg.currency end,
+            'absence', p_date, 'Ishga kelmagan', 'system')
+    on conflict (staff_id, absence_date) where source = 'absence' do nothing
+    returning id into v_pen;
+    continue when v_pen is null;
+
+    v_title := case when v_kind = 'fine'
+      then 'Jarima: ' || fmt_money(v_amount) || ' ' || cfg.currency || ' — ishga kelmaganlik'
+      else 'Qattiq tanbeh — ishga kelmaganlik' end;
+    insert into tasks (title, body, type, assigned_to, assigned_name, created_by, replies, done)
+    values (v_title,
+            concat_ws(E'\n',
+              'Kun: ' || to_char(p_date, 'DD.MM.YYYY') || ', ' || v_dows[v_dow + 1],
+              'Smena: ' || v_shifts,
+              'Bu kuni "Keldim" qayd etilmagan va kelmaslikka ruxsat berilmagan.',
+              case when v_kind = 'fine' then 'Hisob: ishga kelmaganlik = ' || fmt_money(v_amount) || ' ' || cfg.currency end,
+              case when v_kind = 'discipline' then 'Intizomiy chora: Qattiq tanbeh' end,
+              'Sababli bo''lsa, rahbariyatga murojaat qiling — jarima bekor qilinishi mumkin.'),
+            v_kind, s.id, s.name, 'system', '[]'::jsonb, false)
+    returning id into v_task;
+    update penalties set task_id = v_task where id = v_pen;
+    v_cnt := v_cnt + 1;
+  end loop;
+  return v_cnt;
+end $$;
+
+-- Ruxsati bor admin: o'tgan kun uchun kelmaganlarni qo'lda hisoblatish (avtomatik ishga tushmagan bo'lsa)
+create or replace function public.run_absences(p_date date) returns int
+language plpgsql security definer set search_path = public as $$
+declare v_now timestamp := now() at time zone 'Asia/Tashkent';
+begin
+  if not public.admin_can('penalty_manual') then raise exception 'FORBIDDEN' using errcode = '42501'; end if;
+  if p_date is null or p_date > v_now::date or (p_date = v_now::date and v_now::time < time '23:30') then
+    raise exception 'DAY_NOT_OVER';
+  end if;
+  if p_date < v_now::date - 60 then raise exception 'PAST_DATE'; end if;
+  return public.process_absences(p_date);
+end $$;
+
+-- =============================================
+-- ISHGA KELMASLIKKA RUXSAT ("absence_permit" ruxsati) — sanadan-sanagacha, izoh majburiy
+-- =============================================
+create or replace function public.grant_absence(p_staff uuid, p_from date, p_to date, p_comment text) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare s staff; v_by text; v_id uuid; v_cancelled int := 0; x record; v_range text;
+begin
+  if not public.admin_can('absence_permit') then raise exception 'FORBIDDEN' using errcode = '42501'; end if;
+  p_comment := btrim(coalesce(p_comment, ''));
+  if p_comment = '' then raise exception 'NEED_COMMENT'; end if;
+  if p_from is null or p_to is null or p_to < p_from then raise exception 'BAD_RANGE'; end if;
+  if p_to - p_from > 365 then raise exception 'BAD_RANGE'; end if;
+  if p_from < (now() at time zone 'Asia/Tashkent')::date - 60 then raise exception 'PAST_DATE'; end if;
+  select * into s from staff where id = p_staff;
+  if not found then raise exception 'NO_STAFF'; end if;
+  v_by := coalesce((select name from admins where user_id = auth.uid()),
+                   (select name from staff where user_id = auth.uid()), 'Admin');
+
+  insert into absence_permits (staff_id, staff_name, date_from, date_to, comment, created_by)
+  values (s.id, s.name, p_from, p_to, left(p_comment, 500), v_by)
+  returning id into v_id;
+
+  -- Shu kunlar uchun allaqachon yozilgan kelmaganlik jarimalari bekor qilinadi
+  for x in select id from penalties where staff_id = s.id and source = 'absence' and not cancelled
+            and absence_date between p_from and p_to loop
+    perform public.do_cancel_penalty(x.id, 'Kelmaslikka ruxsat berildi: ' || p_comment);
+    v_cancelled := v_cancelled + 1;
+  end loop;
+
+  v_range := to_char(p_from, 'DD.MM.YYYY') || case when p_to > p_from then ' – ' || to_char(p_to, 'DD.MM.YYYY') else '' end;
+  insert into tasks (title, body, type, assigned_to, assigned_name, created_by, replies, done)
+  values ('Ishga kelmaslikka ruxsat: ' || v_range,
+          concat_ws(E'\n',
+            'Kun: ' || v_range || ' (' || (p_to - p_from + 1) || ' kun)',
+            'Bu kunlarda ishga kelmaganingiz uchun jarima yozilmaydi.',
+            'Izoh: ' || left(p_comment, 500),
+            'Ruxsat berdi: ' || v_by,
+            case when v_cancelled > 0 then 'Shu kunlar uchun yozilgan ' || v_cancelled || ' ta jarima / chora bekor qilindi.' end),
+          'note', s.id, s.name, 'system', '[]'::jsonb, false);
+
+  return jsonb_build_object('id', v_id, 'staff_name', s.name, 'range', v_range, 'days', p_to - p_from + 1,
+                            'cancelled_penalties', v_cancelled);
+end $$;
+
+create or replace function public.cancel_absence(p_id uuid) returns void
+language plpgsql security definer set search_path = public as $$
+declare ap absence_permits; v_by text; v_range text;
+begin
+  if not public.admin_can('absence_permit') then raise exception 'FORBIDDEN' using errcode = '42501'; end if;
+  select * into ap from absence_permits where id = p_id for update;
+  if not found or ap.cancelled then raise exception 'NOT_FOUND'; end if;
+  v_by := coalesce((select name from admins where user_id = auth.uid()),
+                   (select name from staff where user_id = auth.uid()), 'Admin');
+  update absence_permits set cancelled = true, cancelled_by = v_by, cancelled_at = now() where id = ap.id;
+  v_range := to_char(ap.date_from, 'DD.MM.YYYY') || case when ap.date_to > ap.date_from then ' – ' || to_char(ap.date_to, 'DD.MM.YYYY') else '' end;
+  if ap.staff_id is not null then
+    insert into tasks (title, body, type, assigned_to, assigned_name, created_by, replies, done)
+    values ('Ishga kelmaslikka ruxsat bekor qilindi: ' || v_range,
+            'Kun: ' || v_range || E'\nIsh kunlaringiz odatdagidek hisoblanadi.' || E'\nBekor qildi: ' || v_by,
+            'note', ap.staff_id, ap.staff_name, 'system', '[]'::jsonb, false);
+  end if;
 end $$;
 
 -- Ruxsati bor admin: davomat yozuvini o'chirish (izoh majburiy).
@@ -866,6 +1090,13 @@ begin
   returning * into rec;
   v_pen := public.apply_lateness(rec, s, v_shift);
   if rec.late_seconds > 0 then v_frz := public.check_freeze(s.id); end if;
+  -- Shu kun uchun yozilgan "kelmaganlik" jarimasi bo'lsa — bekor qilinadi (xodim aslida kelgan)
+  if p_type = 'checkin' then
+    perform public.do_cancel_penalty(x.id, 'Davomat qo''lda kiritildi: ' || p_comment)
+       from penalties x
+      where x.staff_id = s.id and x.source = 'absence' and not x.cancelled
+        and x.absence_date = (p_time at time zone 'Asia/Tashkent')::date;
+  end if;
   return jsonb_build_object('attendance', to_jsonb(rec), 'penalty', v_pen, 'freeze', v_frz);
 end $$;
 
@@ -995,6 +1226,7 @@ begin
     'close_my_stale_session()', 'staff_check(text,float8,float8,uuid)',
     'admin_add_attendance(uuid,uuid,text,timestamptz,text)', 'can_see_task(uuid)',
     'grant_permit(uuid,date,text,text)', 'cancel_permit(uuid)', 'delete_attendance(uuid,text)',
+    'add_manual_penalty(uuid,numeric,text)', 'run_absences(date)', 'grant_absence(uuid,date,date,text)', 'cancel_absence(uuid)',
     'task_set_done(uuid,boolean)', 'task_add_reply(uuid,text)',
     'unfreeze_staff(uuid)', 'set_freeze_limit(int)', 'staff_late_totals()', 'cancel_penalty(uuid,text)'
   ] loop
@@ -1006,6 +1238,7 @@ begin
   revoke all on function public.lateness_with_permit(uuid, jsonb, timestamptz) from public, anon, authenticated;
   revoke all on function public.do_cancel_penalty(uuid, text) from public, anon, authenticated;
   revoke all on function public.check_freeze(uuid) from public, anon, authenticated;
+  revoke all on function public.process_absences(date) from public, anon, authenticated;
 end $$;
 
 -- =============================================
@@ -1020,6 +1253,7 @@ alter table app_tags         enable row level security;
 alter table penalty_settings enable row level security;
 alter table penalties        enable row level security;
 alter table attendance_permits enable row level security;
+alter table absence_permits enable row level security;
 
 -- Oldingi siyosatlarni tozalash
 do $$
@@ -1027,7 +1261,7 @@ declare r record;
 begin
   for r in select policyname, tablename from pg_policies
            where schemaname = 'public'
-             and tablename in ('branches','staff','admins','attendance','tasks','app_tags','penalty_settings','penalties','attendance_permits')
+             and tablename in ('branches','staff','admins','attendance','tasks','app_tags','penalty_settings','penalties','attendance_permits','absence_permits')
   loop
     execute format('drop policy if exists %I on public.%I', r.policyname, r.tablename);
   end loop;
@@ -1069,12 +1303,17 @@ create policy penset_update on penalty_settings for update to authenticated
 
 -- Jarima / intizom tarixi: "dashboard_penalties" ruxsati bor admin yoki xodimning o'zi. Yozish — faqat server
 -- Ruxsatlar: ruxsati bor admin yoki xodimning o'zi. Yozish — faqat RPC (grant_permit / cancel_permit)
+-- Kelmaslikka ruxsatlar: ruxsati bor admin yoki xodimning o'zi. Yozish — faqat RPC
+create policy absence_read on absence_permits for select to authenticated
+  using (public.admin_can_any(array['absence_permit', 'attendance', 'dashboard', 'dashboard_absent', 'reports'])
+         or staff_id = public.my_staff_id());
+
 create policy permits_read on attendance_permits for select to authenticated
   using (public.admin_can_any(array['attendance_permit', 'attendance', 'attendance_edit', 'reports'])
          or staff_id = public.my_staff_id());
 
 create policy penalties_read on penalties for select to authenticated
-  using (public.admin_can_any(array['dashboard_penalties', 'penalty_cancel']) or staff_id = public.my_staff_id());
+  using (public.admin_can_any(array['dashboard_penalties', 'penalty_cancel', 'penalty_manual']) or staff_id = public.my_staff_id());
 
 -- Parol ustunlarini klientga umuman bermaslik (finalize'gacha bo'lgan oraliq uchun ham)
 do $$ begin
@@ -1112,4 +1351,24 @@ where not exists (select 1 from app_tags);
 -- API keshini yangilash: yangi/o'zgargan funksiyalar darhol ko'rinsin
 -- ("Could not find the function ... in the schema cache" xatosining oldini oladi)
 -- =============================================
+-- =============================================
+-- AVTOMATIK KELMAGANLIK TEKSHIRUVI: har kuni 23:30 (Toshkent) = 18:30 UTC
+-- pg_cron yoqilmagan bo'lsa: Supabase Dashboard → Integrations → Cron → Enable, so'ng shu faylni qayta ishga tushiring.
+-- Shungacha admin "Muammoli" bo'limidagi tugma bilan o'tgan kunni qo'lda hisoblata oladi.
+-- =============================================
+do $$ begin
+  create extension if not exists pg_cron;
+exception when others then
+  raise notice 'pg_cron yoqilmadi (%). Avtomatik tekshiruv o''chiq — qo''lda hisoblash ishlaydi.', sqlerrm;
+end $$;
+do $$ begin
+  if exists (select 1 from pg_extension where extname = 'pg_cron') then
+    perform cron.unschedule(jobid) from cron.job where jobname = 'jony-absences';
+    perform cron.schedule('jony-absences', '30 18 * * *',
+      $job$select public.process_absences((now() at time zone 'Asia/Tashkent')::date)$job$);
+  end if;
+exception when others then
+  raise notice 'Cron vazifasini yaratib bo''lmadi: %', sqlerrm;
+end $$;
+
 notify pgrst, 'reload schema';

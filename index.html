@@ -373,13 +373,24 @@
         </div>
         <!-- RUXSATLAR TAB ("attendance_permit" ruxsati) -->
         <div id="att-permits" class="hidden">
-          <div class="section-header">
-            <span class="section-title">Kechikishga ruxsatlar</span>
-            <button class="btn btn-sm btn-primary" onclick="openPermitModal()">+ Ruxsat berish</button>
+          <div id="permits-absence-sec">
+            <div class="section-header">
+              <span class="section-title">Ishga kelmaslikka ruxsatlar</span>
+              <button class="btn btn-sm btn-primary" onclick="openAbsenceModal()">+ Kelmaslikka ruxsat</button>
+            </div>
+            <p style="font-size:12px;color:var(--text3);margin-bottom:12px;">Kasallik, ta'til yoki boshqa sabab bilan xodim
+              ishga kelmaydigan kunlar. Bu kunlarda u "kelmagan" hisoblanmaydi va jarima yozilmaydi.</p>
+            <div id="absence-list" style="margin-bottom:22px;"></div>
           </div>
-          <p style="font-size:12px;color:var(--text3);margin-bottom:12px;">Xodim sababli kechikadigan bo'lsa, o'sha kungi ish
-            boshlanishini ma'lum vaqtgacha suring. Shu vaqtgacha kelsa — kechikish va jarima hisoblanmaydi.</p>
-          <div id="permits-list"></div>
+          <div id="permits-late-sec">
+            <div class="section-header">
+              <span class="section-title">Kechikishga ruxsatlar</span>
+              <button class="btn btn-sm btn-primary" onclick="openPermitModal()">+ Ruxsat berish</button>
+            </div>
+            <p style="font-size:12px;color:var(--text3);margin-bottom:12px;">Xodim sababli kechikadigan bo'lsa, o'sha kungi ish
+              boshlanishini ma'lum vaqtgacha suring. Shu vaqtgacha kelsa — kechikish va jarima hisoblanmaydi.</p>
+            <div id="permits-list"></div>
+          </div>
         </div>
         <!-- ISSUES TAB (kelmagan / tugatmagan) -->
         <div id="att-issues" class="hidden">
@@ -388,6 +399,8 @@
             <input type="date" id="issues-date" onchange="renderIssues()"
               style="flex:1;padding:9px 12px;border-radius:12px;border:none;background:var(--inset-bg);color:var(--text);box-shadow:var(--shadow-in);font-family:'Manrope',sans-serif;font-size:13px;">
           </div>
+          <button class="btn btn-secondary btn-full" id="btn-run-absences" onclick="runAbsences(this)" style="margin-bottom:14px;display:none;">
+            <svg class="ic" aria-hidden="true"><use href="#i-banknote"></use></svg> Kelmaganlarga jarima yozish (tanlangan kun)</button>
           <div id="issues-list"></div>
         </div>
       </div>
@@ -398,8 +411,11 @@
       <div class="page-content">
         <div class="section-header">
           <span class="section-title" id="tasks-title">Vazifalar</span>
-          <button class="btn btn-sm btn-primary" onclick="openAddTask()" id="btn-add-task" style="display:none">+
-            Vazifa</button>
+          <div style="display:flex;gap:8px;">
+            <button class="btn btn-sm btn-secondary" onclick="openManualFine()" id="btn-add-fine" style="display:none">+ Jarima</button>
+            <button class="btn btn-sm btn-primary" onclick="openAddTask()" id="btn-add-task" style="display:none">+
+              Vazifa</button>
+          </div>
         </div>
         <div id="tasks-list"></div>
       </div>
@@ -460,6 +476,12 @@
               </div>
             </div>
             <div id="pen-example" style="font-size:12px;color:var(--text2);margin-bottom:12px;"></div>
+            <div class="inp-group">
+              <label>Ishga kelmaganlik uchun jarima (bir kun)</label>
+              <input type="number" id="pen-absence" min="0" step="0.01" inputmode="decimal" placeholder="0">
+            </div>
+            <p style="font-size:12px;color:var(--text3);margin:-4px 0 4px;">Har kuni 23:30 da hisoblanadi. Jarima tizimidagi
+              xodimga shu summa yoziladi; qolganlarga (yoki summa 0 bo'lsa) — Qattiq tanbeh.</p>
           </div>
           <div class="card">
             <div style="font-weight:700;font-size:14px;margin-bottom:6px;display:flex;align-items:center;gap:8px;"><svg class="ic" aria-hidden="true"><use href="#i-scale"></use></svg> Intizomiy choralar</div>
@@ -806,6 +828,63 @@
       </div>
       <button class="btn btn-secondary btn-full" onclick="closeModal('modal-task-detail')"
         style="margin-top:8px;">Yopish</button>
+    </div>
+  </div>
+
+  <!-- KELMASLIKKA RUXSAT MODALI -->
+  <div class="modal-overlay" id="modal-absence">
+    <div class="modal">
+      <div class="modal-handle"></div>
+      <div class="modal-title">Ishga kelmaslikka ruxsat</div>
+      <div class="inp-group">
+        <label>Xodim *</label>
+        <select id="ab-staff"></select>
+      </div>
+      <div style="display:flex;gap:8px;">
+        <div class="inp-group" style="flex:1;">
+          <label>Qaysi kundan *</label>
+          <input type="date" id="ab-from" onchange="updateAbsenceHint()">
+        </div>
+        <div class="inp-group" style="flex:1;">
+          <label>Qaysi kungacha *</label>
+          <input type="date" id="ab-to" onchange="updateAbsenceHint()">
+        </div>
+      </div>
+      <div id="ab-hint" style="font-size:12px;color:var(--text2);margin:-4px 0 12px;"></div>
+      <div class="inp-group">
+        <label>Izoh (sabab) *</label>
+        <textarea id="ab-comment" rows="2" maxlength="500" placeholder="Masalan: kasallik varaqasi, ta'til" style="resize:none;"></textarea>
+      </div>
+      <div style="display:flex;gap:10px;">
+        <button class="btn btn-secondary" onclick="closeModal('modal-absence')" style="flex:1">Bekor</button>
+        <button class="btn btn-primary" onclick="saveAbsence(this)" style="flex:1">Ruxsat berish</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- NAVBATDAN TASHQARI JARIMA MODALI -->
+  <div class="modal-overlay" id="modal-manual-fine">
+    <div class="modal">
+      <div class="modal-handle"></div>
+      <div class="modal-title">Navbatdan tashqari jarima</div>
+      <div class="inp-group">
+        <label>Xodim *</label>
+        <select id="mf-staff"></select>
+      </div>
+      <div class="inp-group">
+        <label>Summa * <span id="mf-currency" style="font-weight:400;color:var(--text3);"></span></label>
+        <input type="number" id="mf-amount" min="1" step="0.01" inputmode="decimal" placeholder="50000">
+      </div>
+      <div class="inp-group">
+        <label>Sabab *</label>
+        <textarea id="mf-reason" rows="3" maxlength="500" placeholder="Masalan: ish joyini tartibsiz qoldirgan" style="resize:none;"></textarea>
+      </div>
+      <p style="font-size:12px;color:var(--text3);margin-bottom:12px;">Xodimga Vazifalar paneli orqali xabar boradi.
+        Kerak bo'lsa, keyin "Jarimani bekor qilish" orqali bekor qilinadi.</p>
+      <div style="display:flex;gap:10px;">
+        <button class="btn btn-secondary" onclick="closeModal('modal-manual-fine')" style="flex:1">Bekor</button>
+        <button class="btn btn-danger" onclick="saveManualFine(this)" style="flex:1">Jarima belgilash</button>
+      </div>
     </div>
   </div>
 

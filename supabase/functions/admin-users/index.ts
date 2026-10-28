@@ -43,6 +43,7 @@ const PERMISSION_KEYS = [
   "tasks_view", "tasks_manage",
   "staff_view", "staff_manage", "branches",
   "penalty_settings", "staff_freeze", "penalty_cancel", "attendance_permit", "attendance_delete",
+  "penalty_manual", "absence_permit",
 ];
 const str = (v: unknown, max = 200) => (typeof v === "string" ? v.trim().slice(0, max) : "");
 
