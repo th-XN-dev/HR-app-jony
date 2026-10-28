@@ -106,8 +106,24 @@ const SERVER_ERRORS = {
   NOT_FOUND: 'Ma\'lumot topilmadi (o\'chirilgan bo\'lishi mumkin).',
   penalty_thresholds_ok: 'Chegaralar noto\'g\'ri: Ogohlantirish < Tanbeh < Qattiq tanbeh bo\'lishi kerak.'
 };
+// "Keldim" vaqti oralig'i xabarlari (server: TOO_EARLY|07:00|09:00, SHIFT_OVER|09:00–18:00)
+function checkinWindowMessage(m) {
+  let x = /TOO_EARLY\|(\d{2}:\d{2})\|(\d{2}:\d{2})/.exec(m || '');
+  if (x) return { title: 'Hali erta', icon: 'clock',
+    text: `Ishingiz ${x[2]} da boshlanadi. Davomatdan ish vaqtiga yaqinroq — kamida ${x[1]} dan keyin o'ting.` };
+  x = /SHIFT_OVER\|(.*)/.exec(m || '');
+  if (x) return { title: 'Bugungi ish vaqti tugagan', icon: 'alert-triangle',
+    text: `Bugungi smenangiz (${x[1]}) tugagan, shuning uchun "Keldim" qabul qilinmaydi. Zarur bo'lsa, administratorga murojaat qiling.` };
+  return null;
+}
+
+const DB_OUTDATED_MSG = 'Server bazasi ilova versiyasidan eski. Supabase SQL Editor\'da supabase_setup.sql faylini to\'liq ishga tushiring.';
 function errMsg(e) {
   const m = (e && (e.message || e.details || e.code)) || '';
+  const cw = checkinWindowMessage(m);
+  if (cw) return cw.text;
+  // Yangi jadval/ustun/funksiya serverda yo'q — baza yangilanmagan
+  if (/PGRST20[25]|schema cache|42703|42P01|does not exist/i.test(m + ' ' + ((e && e.code) || ''))) return DB_OUTDATED_MSG;
   for (const k in SERVER_ERRORS) if (m.includes(k)) return SERVER_ERRORS[k];
   if (/row-level security|permission denied|42501/i.test(m)) return 'Bu amal uchun ruxsat yo\'q.';
   if (/JWT|not authenticated|session/i.test(m)) return 'Sessiya tugagan. Qayta kiring.';
@@ -160,7 +176,9 @@ function initialsOf(name) { return String(name || '?').split(' ').filter(Boolean
 // ============================================================
 // STATE
 // ============================================================
-const APP_VERSION = 'upg 25';
+const APP_VERSION = 'upg 27';
+// Ilova talab qiladigan baza versiyasi (supabase_setup.sql dagi schema_version() bilan bir xil)
+const DB_SCHEMA_VERSION = 27;
 let currentUser = null;
 let staffList = [], branches = [], tasks = [], attendances = [], admins = [];
 let penaltySettings = null;
@@ -351,9 +369,10 @@ function toggleNotif() {
   localStorage.setItem('notifEnabled', notifEnabled ? '1' : '0');
   if (notifEnabled && 'Notification' in window && Notification.permission === 'default') {
     Notification.requestPermission().then(p => {
-      if (p === 'granted') showToast('Bildirishnomalar yoqildi', 1800, 'ok');
+      if (p === 'granted') { showToast('Bildirishnomalar yoqildi', 1800, 'ok'); setupPush(); }
     });
-  }
+  } else if (notifEnabled) setupPush();
+  else removePush();
 }
 
 // ============================================================
@@ -496,15 +515,103 @@ function afterLogin() {
   });
   // Bildirishnoma ruxsatini so'rash
   if ('Notification' in window && Notification.permission === 'default') {
-    setTimeout(() => { try { Notification.requestPermission(); } catch (e) { } }, 2000);
+    setTimeout(() => {
+      try { Notification.requestPermission().then(p => { if (p === 'granted') setupPush(); }); } catch (e) { }
+    }, 2000);
   }
   // Yangi vazifalar: Realtime orqali darhol; polling — faqat zaxira
   subscribeTasks();
+  if (isAdminUser()) checkDbVersion();
+  else { setupPush(); startShiftReminderTimer(); }
   if (taskPollTimer) clearInterval(taskPollTimer);
   taskPollTimer = setInterval(() => { loadTasks().catch(e => console.warn('loadTasks:', e)); }, 120000);
   // O'chirilgan xodim / o'zgargan ruxsatlar darhol kuchga kirsin
   if (accessTimer) clearInterval(accessTimer);
   accessTimer = setInterval(verifyAccess, 60000);
+}
+
+// Baza versiyasi ilovadan eski bo'lsa — adminlarga ogohlantirish (yangi funksiyalar ishlamaydi)
+async function checkDbVersion() {
+  let v = 0;
+  try { const { data, error } = await sb.rpc('schema_version'); if (!error) v = Number(data) || 0; } catch (e) { }
+  if (v >= DB_SCHEMA_VERSION) return;
+  infoModal('Bazani yangilash kerak',
+    `Ilova versiyasi: ${APP_VERSION}. Server bazasi eskiroq (${v || 'aniqlanmadi'} < ${DB_SCHEMA_VERSION}), shuning uchun ba'zi bo'limlar xato beradi.\n\n`
+    + `Supabase Dashboard → SQL Editor'da supabase_setup.sql faylini to'liq ishga tushiring, so'ng ilovani yangilang.`, 'alert-triangle');
+}
+
+// ============================================================
+// "KECH QOLYAPSIZ" ESLATMASI
+// 1) Web Push — ilova yopiq bo'lsa ham keladi (server: pg_cron + shift-reminders Edge Function)
+// 2) Ilova ochiq bo'lsa — shu yerda ham tekshiriladi (push sozlanmagan bo'lsa ham ishlaydi)
+// ============================================================
+function urlB64ToUint8Array(b64) {
+  const pad = '='.repeat((4 - b64.length % 4) % 4);
+  const raw = atob((b64 + pad).replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from([...raw].map(c => c.charCodeAt(0)));
+}
+
+async function setupPush() {
+  try {
+    if (!currentUser || isAdminUser() || !notifEnabled) return;
+    if (!('serviceWorker' in navigator) || !('PushManager' in window) || Notification.permission !== 'granted') return;
+    const reg = await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) {
+      const r = await fetch(`${SUPABASE_URL}/functions/v1/shift-reminders`, { headers: { apikey: SUPABASE_KEY } });
+      if (!r.ok) return; // push hali sozlanmagan — ilova ichidagi eslatma ishlaydi
+      const { publicKey } = await r.json();
+      if (!publicKey) return;
+      sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlB64ToUint8Array(publicKey) });
+    }
+    const j = sub.toJSON();
+    await sb.rpc('save_push_subscription', { p_endpoint: j.endpoint, p_p256dh: j.keys.p256dh, p_auth: j.keys.auth, p_ua: navigator.userAgent });
+  } catch (e) { console.warn('push:', e); }
+}
+
+async function removePush() {
+  try {
+    if (!('serviceWorker' in navigator)) return;
+    const reg = await navigator.serviceWorker.getRegistration();
+    const sub = reg && await reg.pushManager.getSubscription();
+    if (!sub) return;
+    try { await sb.rpc('delete_push_subscription', { p_endpoint: sub.endpoint }); } catch (e) { }
+    await sub.unsubscribe();
+  } catch (e) { console.warn('push:', e); }
+}
+
+let shiftReminderTimer = null;
+function startShiftReminderTimer() {
+  if (shiftReminderTimer) clearInterval(shiftReminderTimer);
+  checkShiftReminder();
+  shiftReminderTimer = setInterval(checkShiftReminder, 30000);
+}
+
+function checkShiftReminder() {
+  if (!currentUser || isAdminUser() || currentUser.frozen || myAbsenceToday || openSession()) return;
+  const n = uzNow();
+  const hm = n.hour * 60 + n.minute;
+  const limit = (penaltySettings && penaltySettings.early_checkin_minutes) || 120;
+  todayShiftsFor(n.dow).forEach(sh => {
+    let eff = sh.startMin;
+    if (myPermitToday) { const [h, m] = myPermitToday.split(':').map(Number); const u = h * 60 + m; if (u > sh.startMin && u < sh.endMin) eff = u; }
+    const left = eff - hm;
+    if (left < 0 || left > 5) return;
+    // shu smena uchun "Keldim" qilinganmi
+    if (myTodayRecords.some(r => r.type === 'checkin' && (() => { const p = uzParts(new Date(r.time)); return p.hour * 60 + p.minute >= sh.startMin - limit; })())) return;
+    const key = `remind_${n.dateStr}_${minToHHMM(eff)}`;
+    try { if (localStorage.getItem(key)) return; localStorage.setItem(key, '1'); } catch (e) { }
+    const title = 'Ishga kech qolyapsiz!';
+    const body = `Ish ${minToHHMM(eff)} da boshlanadi${left ? ` (${left} daqiqa qoldi)` : ''}. Davomatdan o'ting, aks holda `
+      + (currentUser.penalty_enabled ? 'jarima belgilanadi.' : 'intizomiy chora qo\'llanadi.');
+    infoModal(title, body, 'alert-triangle');
+    if (notifEnabled && 'Notification' in window && Notification.permission === 'granted' && 'serviceWorker' in navigator) {
+      navigator.serviceWorker.ready.then(reg => reg.showNotification(title, {
+        body, icon: './icon-192.png', badge: './icon-192.png', vibrate: [200, 100, 200],
+        tag: `shift-${minToHHMM(eff)}`, renotify: true, requireInteraction: true
+      })).catch(() => { });
+    }
+  });
 }
 
 // Akkaunt hali ham mavjudmi va ruxsatlar o'zgarmadimi — serverdan tekshirish
@@ -546,9 +653,11 @@ function subscribeTasks() {
 }
 
 async function doLogout() {
+  await removePush(); // bu qurilmaga boshqa xodimning eslatmalari kelmasin
   if (myClockTimer) clearInterval(myClockTimer);
   if (taskPollTimer) clearInterval(taskPollTimer);
   if (accessTimer) clearInterval(accessTimer);
+  if (shiftReminderTimer) clearInterval(shiftReminderTimer);
   if (taskChannel) sb.removeChannel(taskChannel);
   try { await sb.auth.signOut(); } catch (e) { }
   currentUser = null;
@@ -1011,6 +1120,8 @@ async function grabBranchLocation(btn) {
 
 let myClockTimer = null;
 let myTodayRecords = [];
+let myOpenSession = null;
+let myAbsenceToday = false, myPermitToday = null; // bugungi kelmaslik / kechikish ruxsati (eslatma uchun) // serverdan (my_open_session): tungi smenada kechagi "Keldim" ham hisobga olinadi
 
 // O'zbekiston (Tashkent, UTC+5) vaqtini olish
 // Tashkent (Asia/Tashkent, UTC+5) vaqtini ishonchli olish.
@@ -1076,6 +1187,9 @@ async function refreshMyAttendance() {
     .lt('time', toUtc.toISOString())
     .order('time', { ascending: true }));
   myTodayRecords = data || [];
+  // Ochiq sessiyani server aniqlaydi (ish vaqti tugashi va tungi smena bilan bir xil qoida)
+  try { myOpenSession = must(await sb.rpc('my_open_session')); }
+  catch (e) { const last = myTodayRecords[myTodayRecords.length - 1]; myOpenSession = last && last.type === 'checkin' ? last : null; }
   renderMyToday();
   // Bugungi ruxsat (ish boshlanishi surilgan bo'lsa) — xodimga ko'rsatiladi
   const pb = document.getElementById('my-permit-banner');
@@ -1084,6 +1198,8 @@ async function refreshMyAttendance() {
       .eq('staff_id', currentUser.id).eq('permit_date', n.dateStr).eq('cancelled', false).maybeSingle());
     const ab = must(await sb.from('absence_permits').select('date_from, date_to, comment')
       .eq('staff_id', currentUser.id).eq('cancelled', false).lte('date_from', n.dateStr).gte('date_to', n.dateStr).limit(1)) || [];
+    myAbsenceToday = ab.length > 0;
+    myPermitToday = pm ? String(pm.allowed_until).slice(0, 5) : null;
     if (ab.length && pb) {
       const to = String(ab[0].date_to).split('-').reverse().join('.');
       pb.innerHTML = `${ic('calendar')} Sizga ${esc(to)} gacha ishga kelmaslikka ruxsat berilgan. Izoh: ${esc(ab[0].comment)}`;
@@ -1136,7 +1252,16 @@ function renderMyToday() {
       banner.style.color = 'var(--text2)';
       banner.innerHTML = '<span class="dot dot-gray"></span>Hozir ish vaqtida emassiz';
     } else {
-      banner.style.display = 'none';
+      // Hali "Keldim" qilinmagan: juda erta bo'lsa — davomat qachon ochilishini ko'rsatamiz
+      const w = myAbsenceToday ? { status: 'ok' } : localCheckinWindow();
+      if (w.status === 'too_early') {
+        banner.style.display = '';
+        banner.style.background = 'var(--inset-bg)';
+        banner.style.color = 'var(--text2)';
+        banner.innerHTML = `${ic('clock')} Davomat ${esc(w.earliest)} dan ochiladi (ish ${esc(w.start)} da boshlanadi)`;
+      } else {
+        banner.style.display = 'none';
+      }
     }
   }
 
@@ -1159,9 +1284,7 @@ function renderMyToday() {
 
 // Ochiq sessiyani aniqlash: oxirgi yozuv 'checkin' bo'lsa — sessiya ochiq
 function openSession() {
-  if (!myTodayRecords.length) return null;
-  const last = myTodayRecords[myTodayRecords.length - 1];
-  return last.type === 'checkin' ? last : null;
+  return myOpenSession;
 }
 
 // Unutilgan Ketdim'ni avtomatik yopish — SERVERDA (close_my_stale_session):
@@ -1199,6 +1322,36 @@ function pickShiftAt(list, hm) {
     else if (!last || end > last._end) { last = Object.assign({}, sh, { _end: end }); }
   });
   return inProg || upcoming || last;
+}
+
+// "Keldim" oralig'i — serverdagi checkin_window() bilan bir xil qoida (GPS so'ramasdan oldin tekshirish uchun)
+function localCheckinWindow(now) {
+  const n = now || uzNow();
+  const hm = n.hour * 60 + n.minute;
+  const limit = (penaltySettings && penaltySettings.early_checkin_minutes) || 120;
+  const shifts = parseShifts(currentUser.shifts);
+  const toMin = t => { const [h, m] = t.split(':').map(Number); return h * 60 + m; };
+  let any = false, inProg = false, upS = null; const labels = [];
+  shifts.forEach(sh => {
+    if (!sh || !/^\d{1,2}:\d{2}/.test(sh.start || '')) return;
+    const s = toMin(sh.start);
+    let d = null;
+    if (/^\d{1,2}:\d{2}/.test(sh.end || '')) { d = toMin(sh.end) - s; if (d <= 0) d += 1440; }
+    const days = Array.isArray(sh.days) ? sh.days.map(Number) : [];
+    // kechagi tungi smena hali davom etmoqda
+    if (d !== null && s + d > 1440 && hm < s + d - 1440 && (!days.length || days.includes((n.dow + 6) % 7))) inProg = true;
+    if (days.length && !days.includes(n.dow)) return;
+    any = true;
+    labels.push(sh.start + (sh.end ? '–' + sh.end : ''));
+    if (hm >= s && hm < s + (d === null ? 240 : d)) inProg = true;
+    else if (hm < s && (upS === null || s < upS)) upS = s;
+  });
+  if (inProg || !any) return { status: 'ok' };
+  if (upS !== null) {
+    if (upS - hm <= limit) return { status: 'ok', startsIn: upS - hm, start: minToHHMM(upS) };
+    return { status: 'too_early', earliest: minToHHMM(upS - limit), start: minToHHMM(upS) };
+  }
+  return { status: 'over', label: labels.join(', ') };
 }
 
 function todayShiftsFor(dow) {
@@ -1244,6 +1397,21 @@ async function myCheck(type) {
     }
   }
 
+  // Juda erta yoki smena tugagandan keyin — GPS so'ramasdan darhol tushuntiramiz (yakuniy tekshiruv serverda)
+  if (type === 'checkin' && !session) {
+    const w = localCheckinWindow();
+    if (w.status === 'too_early') {
+      const msg = checkinWindowMessage(`TOO_EARLY|${w.earliest}|${w.start}`);
+      infoModal(msg.title, msg.text, msg.icon);
+      return;
+    }
+    if (w.status === 'over') {
+      const msg = checkinWindowMessage(`SHIFT_OVER|${w.label}`);
+      infoModal(msg.title, msg.text, msg.icon);
+      return;
+    }
+  }
+
   // Tartib tekshiruvi
   if (type === 'checkin' && session) {
     showToast('Avval "Ketdim" qiling, keyin yana "Keldim".', 3000);
@@ -1252,6 +1420,13 @@ async function myCheck(type) {
   if (type === 'checkout' && !session) {
     showToast('Avval "Keldim" qiling!');
     return;
+  }
+  // Ish vaqti tugamasdan "Ketdim" — tasodifiy bosilishning oldini olish uchun tasdiq so'raladi
+  if (type === 'checkout' && session.expected_end && Date.now() < new Date(session.expected_end).getTime() - 60000) {
+    const left = Math.round((new Date(session.expected_end).getTime() - Date.now()) / 60000);
+    const ok = await confirmDialog('Ish vaqti hali tugamagan',
+      `Ish vaqtingiz ${fmtUzTime(session.expected_end)} da tugaydi (yana ${fmtDuration(left)}). Hozir "Ketdim" qilishni tasdiqlaysizmi?`);
+    if (!ok) return;
   }
 
   const btn = document.getElementById(type === 'checkin' ? 'btn-checkin' : 'btn-checkout');
@@ -1349,7 +1524,9 @@ async function myCheck(type) {
     loadTasks().catch(() => { });
   } catch (e) {
     hideLoader();
-    showToast(errMsg(e), 5000);
+    const cw = checkinWindowMessage((e && e.message) || '');
+    if (cw) infoModal(cw.title, cw.text, cw.icon);
+    else showToast(errMsg(e), 5000);
   } finally {
     restore();
     renderMyToday();
@@ -1443,10 +1620,16 @@ function computeIssues(dateStr, records, absences = []) {
     if (last.type !== 'checkin') return;
     const lp = uzParts(new Date(last.time));
     const cMin = lp.hour * 60 + lp.minute;
-    const near = pickShiftAt(todayShifts.map(sh => ({ start: sh.start, end: sh.end, startMin: toMin(sh.start), endMin: sh.end ? toMin(sh.end) : null })), cMin);
-    let dur = 240;
-    if (near.end) { dur = near.endMin - near.startMin; if (dur <= 0) dur += 1440; }
-    const deadline = new Date(last.time).getTime() + (dur + 60) * 60000;
+    // Kutilgan tugash = kelgan vaqtdan keyin tugaydigan smenalarning eng kechi (serverdagi session_expected_end bilan bir xil)
+    let endMin = null;
+    todayShifts.forEach(sh => {
+      const s = toMin(sh.start);
+      let e = sh.end ? toMin(sh.end) : s + 240;
+      if (sh.end && e <= s) e += 1440; // tungi smena
+      if (e > cMin && (endMin === null || e > endMin)) endMin = e;
+    });
+    if (endMin === null) return; // smenasiz — "tugatmagan" deb hisoblanmaydi
+    const deadline = tashkentDayStart(lp.dateStr).getTime() + (endMin + 60) * 60000;
     if (nowMs >= deadline) notClosed.push({ name: st.name, branch: last.branch_name || '', checkinTime: lp });
   });
   return { notCome, notClosed, excused };
@@ -2307,9 +2490,27 @@ function buildSessions(data) {
 function makeSession(cin, cout) {
   const ref = cin || cout;
   const lp = uzParts(new Date(ref.time));
-  let durMin = null;
-  if (cin && cout) durMin = Math.round((new Date(cout.time) - new Date(cin.time)) / 60000);
+  let durMin = null, earlyMin = 0;
+  if (cin && cout) {
+    // Erta kelgan bo'lsa ish vaqti smena boshlanishidan hisoblanadi
+    let startMs = new Date(cin.time).getTime();
+    const st = staffList.find(s => s.id === cin.staff_id);
+    if (st) {
+      const cp = uzParts(new Date(cin.time));
+      const cMin = cp.hour * 60 + cp.minute;
+      const toMin = t => { const [h, m] = t.split(':').map(Number); return h * 60 + m; };
+      const list = parseShifts(st.shifts).filter(sh => sh && sh.start && (!sh.days || !sh.days.length || sh.days.some(d => Number(d) === cp.dow)))
+        .map(sh => ({ startMin: toMin(sh.start), endMin: sh.end ? toMin(sh.end) : null }));
+      const picked = list.length ? pickShiftAt(list, cMin) : null;
+      if (picked && picked.startMin > cMin) {
+        earlyMin = picked.startMin - cMin;
+        startMs = tashkentDayStart(cp.dateStr).getTime() + picked.startMin * 60000;
+      }
+    }
+    durMin = Math.max(0, Math.round((new Date(cout.time).getTime() - startMs) / 60000));
+  }
   return {
+    earlyMin,
     staff_name: ref.staff_name || '-',
     branch_name: ref.branch_name || '-',
     date: `${String(lp.day).padStart(2, '0')}.${String(lp.month).padStart(2, '0')}.${lp.year}`,
@@ -2359,6 +2560,7 @@ function exportExcelSessions() {
     let holat = [];
     if (s.lateMin > 0) holat.push(`${fmtDuration(s.lateMin)} kech`);
     else if (s.checkin) holat.push(s.noShift ? 'Smena yo\'q' : 'Vaqtida');
+    if (s.earlyMin > 0) holat.push(`${fmtDuration(s.earlyMin)} erta kelgan (ish vaqti smena boshidan)`);
     if (!s.checkout) holat.push('Ketdim yo\'q');
     if (s.autoClosed) holat.push('Avto-yopilgan');
     if (!s.checkin) holat.push('Keldimsiz');
@@ -2610,7 +2812,8 @@ function renderPenaltySettings() {
   document.getElementById('pen-reprimand').value = s.reprimand_from;
   document.getElementById('pen-severe').value = s.severe_from;
   document.getElementById('pen-absence').value = Number(s.absence_amount || 0);
-  ['pen-unit', 'pen-amount', 'pen-currency', 'pen-warning', 'pen-reprimand', 'pen-severe', 'pen-absence']
+  document.getElementById('pen-early').value = Number(s.early_checkin_minutes || 120);
+  ['pen-unit', 'pen-amount', 'pen-currency', 'pen-warning', 'pen-reprimand', 'pen-severe', 'pen-absence', 'pen-early']
     .forEach(id => { document.getElementById(id).oninput = updatePenaltyHints; });
   updatePenaltyHints();
 }
@@ -2623,7 +2826,8 @@ function readPenaltyForm() {
     warning_from: parseInt(document.getElementById('pen-warning').value, 10),
     reprimand_from: parseInt(document.getElementById('pen-reprimand').value, 10),
     severe_from: parseInt(document.getElementById('pen-severe').value, 10),
-    absence_amount: Number(document.getElementById('pen-absence').value || 0)
+    absence_amount: Number(document.getElementById('pen-absence').value || 0),
+    early_checkin_minutes: parseInt(document.getElementById('pen-early').value, 10)
   };
 }
 
@@ -2632,6 +2836,8 @@ function penaltyFormError(f) {
   if (!Number.isFinite(f.amount) || f.amount < 0) return 'Summa 0 yoki undan katta son bo\'lishi kerak';
   if (!f.currency || f.currency.length > 10) return 'Valyutani kiriting (masalan: UZS)';
   if (!Number.isFinite(f.absence_amount) || f.absence_amount < 0) return 'Kelmaganlik jarimasi 0 yoki undan katta bo\'lishi kerak';
+  if (!Number.isInteger(f.early_checkin_minutes) || f.early_checkin_minutes < 15 || f.early_checkin_minutes > 720)
+    return 'Erta kelish chegarasi 15 dan 720 daqiqagacha bo\'lishi kerak';
   if (![f.warning_from, f.reprimand_from, f.severe_from].every(Number.isInteger)) return 'Chegaralarni butun son bilan kiriting';
   if (!(f.warning_from >= 2 && f.warning_from < f.reprimand_from && f.reprimand_from < f.severe_from))
     return 'Chegaralar: 2 ≤ Ogohlantirish < Tanbeh < Qattiq tanbeh bo\'lishi kerak';
@@ -2645,6 +2851,9 @@ function updatePenaltyHints() {
   const amt = Number.isFinite(f.amount) ? f.amount : 0;
   document.getElementById('pen-example').textContent =
     `Masalan: ${fmtLate(sample)} kechiksa → ${units} ${UNIT_LABELS[f.unit] || ''} × ${fmtMoney(amt)} ${f.currency} = ${fmtMoney(units * amt)} ${f.currency}`;
+  const em = Number.isInteger(f.early_checkin_minutes) ? f.early_checkin_minutes : 120;
+  document.getElementById('pen-early-hint').textContent =
+    `Masalan, ish 09:00 da boshlansa — "Keldim" ${minToHHMM(Math.max(0, 540 - em))} dan qabul qilinadi. Undan erta bosilsa, xodimga qachon kelish kerakligi aytiladi.`;
   const err = penaltyFormError(f);
   document.getElementById('pen-levels').innerHTML = err && /Chegara/.test(err) ? ic('alert-triangle') + ' ' + esc(err)
     : `1–${f.warning_from - 1} daq: ${ic('bell')} Bildirishnoma · ${f.warning_from}–${f.reprimand_from - 1}: ${ic('alert-triangle')} Ogohlantirish · `

@@ -44,7 +44,7 @@ SQL Editor'da `supabase_finalize.sql` ni ishga tushiring. Agar Auth'ga bog'lanma
 
 ## 5. Saytni yangilash
 Quyidagi fayllarni hostingga joylang: `index.html`, `app.js`, `styles.css`, `sw.js`, `manifest.json`, ikonkalar.
-Service worker keshi (`jony-kids-v15`) yangilangani uchun telefonlar yangi versiyani o'zi yuklab oladi. Hamma bir marta qayta login qiladi.
+Service worker keshi (`jony-kids-v17`) yangilangani uchun telefonlar yangi versiyani o'zi yuklab oladi. Hamma bir marta qayta login qiladi.
 
 ## 6. Jarima tizimini sozlash (Super Admin)
 1. **Boshqaruv → Jarima:** hisoblash birligini (soniya / daqiqa / soat), summani, valyutani va intizom chegaralarini kiriting.
@@ -57,6 +57,24 @@ Service worker keshi (`jony-kids-v15`) yangilangani uchun telefonlar yangi versi
 8. **Navbatdan tashqari jarima** ("penalty_manual" ruxsati): Vazifalar yoki Dashboard → "+ Jarima". Xodim, summa va sabab (majburiy).
 9. **Kelmaganlik jarimasi:** Boshqaruv → Jarima → "Ishga kelmaganlik uchun jarima" summasi. Har kuni 23:30 da avtomatik hisoblanadi (pg_cron kerak: Supabase Dashboard → Integrations → Cron → Enable, so'ng `supabase_setup.sql` ni qayta ishga tushiring). Cron yoqilmaguncha: Davomat → Muammoli → kunni tanlab "Kelmaganlarga jarima yozish".
 10. **Kelmaslikka ruxsat** ("absence_permit" ruxsati): Davomat → Ruxsatlar → "+ Kelmaslikka ruxsat". Sanadan-sanagacha, izoh majburiy.
+
+11. **Erta kelish chegarasi:** Boshqaruv → Jarima → "Erta kelish chegarasi (daqiqa)" (standart 120). Undan erta "Keldim" bosilsa, xodimga qachondan o'tish mumkinligi aytiladi. Smena tugagandan keyin ham "Keldim" qabul qilinmaydi. Admin qo'lda belgilashda cheklov yo'q.
+
+## 7. "Ishga kech qolyapsiz" push eslatmasi (smenaga 5 daqiqa qolganda)
+Ilova ochiq bo'lsa eslatma darhol ishlaydi. **Ilova yopiq bo'lsa ham** kelishi uchun bir martalik sozlash:
+1. VAPID kalitlarini yarating (kompyuterda): `npx web-push generate-vapid-keys`
+2. Kalitlarni Supabase'ga secret qilib qo'ying:
+   ```bash
+   supabase secrets set VAPID_PUBLIC_KEY='...' VAPID_PRIVATE_KEY='...' VAPID_SUBJECT='mailto:admin@jonykids.uz'
+   ```
+   (yoki Dashboard → Edge Functions → Secrets). **Private kalitni hech kimga bermang.**
+3. Funksiyani joylang: `supabase functions deploy shift-reminders --no-verify-jwt`
+4. Supabase Dashboard → Integrations → **Cron** va **pg_net** ni yoqing, so'ng `supabase_setup.sql` ni qayta ishga tushiring (har daqiqalik tekshiruv yaratiladi).
+5. Xodimlar ilovada bildirishnomalarga ruxsat beradi (Sozlamalar → Bildirishnomalar yoqilgan bo'lsin).
+
+Eslatmalar:
+- iPhone'da push faqat ilova **bosh ekranga o'rnatilgan** bo'lsa ishlaydi (iOS 16.4+).
+- Eslatma kelmaslikka ruxsati bor, allaqachon "Keldim" qilgan va muzlatilgan xodimlarga yuborilmaydi; kechikishga ruxsat bo'lsa — surilgan vaqtdan 5 daqiqa oldin.
 
 ## Tekshirish ro'yxati
 - [ ] Xodim kira oladi va faqat "Davomat" bilan "Vazifalar"ni ko'radi

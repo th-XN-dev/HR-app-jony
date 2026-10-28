@@ -194,6 +194,35 @@ alter table staff add column if not exists late_counter_from timestamptz not nul
 alter table penalty_settings add column if not exists freeze_limit_minutes int not null default 1440;
 -- Ishga kelmaganlik uchun jarima summasi (jarima tizimidagi xodimlar uchun; 0 — pul jarimasi yo'q, Qattiq tanbeh)
 alter table penalty_settings add column if not exists absence_amount numeric(14, 2) not null default 0;
+-- Erta kelish chegarasi: "Keldim" smena boshlanishidan ko'pi bilan shuncha daqiqa oldin qabul qilinadi
+alter table penalty_settings add column if not exists early_checkin_minutes int not null default 120;
+do $$ begin
+  alter table penalty_settings add constraint penalty_early_checkin_ok check (early_checkin_minutes between 15 and 720);
+exception when duplicate_object then null;
+end $$;
+
+-- Web Push obunalari (xodim telefoni / brauzeri)
+create table if not exists push_subscriptions (
+  id uuid primary key default gen_random_uuid(),
+  staff_id uuid references staff(id) on delete cascade,
+  endpoint text unique not null,
+  p256dh text not null,
+  auth text not null,
+  user_agent text,
+  created_at timestamptz default now()
+);
+-- Yuborilgan "kech qolyapsiz" eslatmalari (bir smenaga bitta)
+create table if not exists shift_reminders (
+  staff_id uuid references staff(id) on delete cascade,
+  reminder_date date not null,
+  shift_start text not null,
+  sent_at timestamptz default now(),
+  primary key (staff_id, reminder_date, shift_start)
+);
+-- Ichki sozlamalar (klientga ko'rinmaydi): cron maxfiy kaliti, funksiyalar manzili
+create table if not exists app_config (key text primary key, value text not null);
+insert into app_config (key, value) values ('cron_secret', encode(gen_random_bytes(24), 'hex')) on conflict (key) do nothing;
+insert into app_config (key, value) values ('functions_url', 'https://ovqzfqklulgfwmpxmjaa.supabase.co/functions/v1') on conflict (key) do nothing;
 do $$ begin
   alter table penalty_settings add constraint penalty_absence_amount_ok check (absence_amount >= 0);
 exception when duplicate_object then null;
@@ -992,23 +1021,227 @@ begin
   return jsonb_build_object('id', a.id, 'deleted', true, 'penalty_cancelled', v_pen_cancelled);
 end $$;
 
--- Unutilgan Ketdim'ni avtomatik yopish (smena tugashi + 60 daqiqadan keyin)
+-- Ish sessiyasining kutilgan tugashi: "Keldim" qilingan kundagi smenalardan
+-- kelgan vaqtdan KEYIN tugaydiganlarining ENG KECHI (yarim tundan o'tadigan smena hisobga olinadi).
+-- Avval "kelgan vaqt + smena davomiyligi" olinardi: erta kelgan yoki kuniga ikki smenali xodimning
+-- sessiyasi ish vaqti tugamasdan avtomatik yopilib, keyin "Ketdim" xato berardi.
+-- NULL — shu kunga smena yo'q (avtomatik yopilmaydi).
+create or replace function public.session_expected_end(p_shifts jsonb, p_checkin timestamptz) returns timestamptz
+language plpgsql stable as $$
+declare
+  v_local timestamp := p_checkin at time zone 'Asia/Tashkent';
+  d date := (p_checkin at time zone 'Asia/Tashkent')::date;
+  v_dow int := extract(dow from (p_checkin at time zone 'Asia/Tashkent'))::int;
+  arr jsonb := p_shifts; sh jsonb; s int; e int; v_end timestamp; best timestamp;
+begin
+  if arr is null then return null; end if;
+  if jsonb_typeof(arr) = 'string' then arr := (arr #>> '{}')::jsonb; end if;
+  if jsonb_typeof(arr) <> 'array' then return null; end if;
+  for sh in select value from jsonb_array_elements(arr) loop
+    if coalesce(sh ->> 'start', '') !~ '^\d{1,2}:\d{2}' then continue; end if;
+    if jsonb_typeof(sh -> 'days') = 'array' and jsonb_array_length(sh -> 'days') > 0
+       and not exists (select 1 from jsonb_array_elements_text(sh -> 'days') x(v) where btrim(v) = v_dow::text) then
+      continue;
+    end if;
+    s := split_part(sh ->> 'start', ':', 1)::int * 60 + split_part(sh ->> 'start', ':', 2)::int;
+    if coalesce(sh ->> 'end', '') ~ '^\d{1,2}:\d{2}' then
+      e := split_part(sh ->> 'end', ':', 1)::int * 60 + split_part(sh ->> 'end', ':', 2)::int;
+      v_end := d + make_interval(mins => e);
+      if e <= s then v_end := v_end + interval '1 day'; end if;   -- tungi smena
+    else
+      v_end := d + make_interval(mins => s + 240);                 -- tugash vaqti yo'q: 4 soat
+    end if;
+    if v_end > v_local and (best is null or v_end > best) then best := v_end; end if;
+  end loop;
+  if best is null then return null; end if;
+  return best at time zone 'Asia/Tashkent';
+end $$;
+
+-- Sessiya hali ochiqmi: oxirgi yozuv "Keldim" va u bugungi yoki smenasi hali tugamagan (+60 daqiqa)
+create or replace function public.session_is_open(p_last attendance, p_shifts jsonb) returns boolean
+language plpgsql stable as $$
+declare v_end timestamptz;
+begin
+  if p_last.id is null or p_last.type <> 'checkin' then return false; end if;
+  if (p_last.time at time zone 'Asia/Tashkent')::date = (now() at time zone 'Asia/Tashkent')::date then return true; end if;
+  v_end := public.session_expected_end(p_shifts, p_last.time);
+  return v_end is not null and now() < v_end + interval '60 minutes';
+end $$;
+
+-- Unutilgan Ketdim'ni avtomatik yopish: faqat smena TUGAGANIDAN 60 daqiqa o'tgach.
+-- Avtomatik "Ketdim" vaqti = smena tugash vaqti.
 create or replace function public.close_my_stale_session() returns boolean
 language plpgsql security definer set search_path = public as $$
-declare s staff; v_last attendance; sh record; v_out timestamptz;
+declare s staff; v_last attendance; v_end timestamptz;
 begin
   select * into s from staff where user_id = auth.uid();
   if not found then return false; end if;
   perform pg_advisory_xact_lock(hashtext('att:' || s.id::text));
   select * into v_last from attendance where staff_id = s.id and not deleted order by time desc limit 1;
   if v_last.id is null or v_last.type <> 'checkin' then return false; end if;
-  select * into sh from public.pick_shift(s.shifts, v_last.time at time zone 'Asia/Tashkent');
-  if not found or sh.dur_min is null then return false; end if;
-  v_out := v_last.time + make_interval(mins => sh.dur_min);
-  if now() < v_out + interval '60 minutes' then return false; end if;
+  v_end := public.session_expected_end(s.shifts, v_last.time);
+  if v_end is null then return false; end if;                       -- smenasiz kun — avtomatik yopilmaydi
+  if now() < v_end + interval '60 minutes' then return false; end if;
   insert into attendance (staff_id, staff_name, branch_id, branch_name, type, time, late_minutes, auto_closed)
-  values (s.id, s.name, v_last.branch_id, v_last.branch_name, 'checkout', v_out, 0, true);
+  values (s.id, s.name, v_last.branch_id, v_last.branch_name, 'checkout', greatest(v_end, v_last.time), 0, true);
   return true;
+end $$;
+
+-- Xodimning hozir ochiq sessiyasi (ilova tugmalari va "erta ketish" ogohlantirishi uchun)
+create or replace function public.my_open_session() returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare s staff; v_last attendance;
+begin
+  select * into s from staff where user_id = auth.uid() and not frozen;
+  if not found then return null; end if;
+  select * into v_last from attendance where staff_id = s.id and not deleted order by time desc limit 1;
+  if not public.session_is_open(v_last, s.shifts) then return null; end if;
+  return to_jsonb(v_last) || jsonb_build_object('expected_end', public.session_expected_end(s.shifts, v_last.time));
+end $$;
+
+-- "Keldim" vaqti ruxsat etilgan oraliqdami:
+--   ok         — smena davom etmoqda, yoki boshlanishiga p_early_limit daqiqadan kam qoldi, yoki bugun smena yo'q
+--   too_early  — juda erta: earliest = eng erta ruxsat etilgan vaqt, shift_label = smena boshlanishi
+--   over       — bugungi barcha smenalar tugagan (kechasi bosilgan tugma ertangi kunga emas, bugunga yozilib,
+--                katta "kechikish" chiqmasligi uchun)
+create or replace function public.checkin_window(p_shifts jsonb, p_time timestamptz, p_early_limit int)
+returns table (status text, earliest text, shift_label text)
+language plpgsql stable as $$
+declare
+  v_local timestamp := p_time at time zone 'Asia/Tashkent';
+  v_hm int := extract(hour from (p_time at time zone 'Asia/Tashkent'))::int * 60 + extract(minute from (p_time at time zone 'Asia/Tashkent'))::int;
+  v_dow int := extract(dow from (p_time at time zone 'Asia/Tashkent'))::int;
+  arr jsonb := p_shifts; sh jsonb; s int; e int; d int; w_end int;
+  v_any boolean := false; v_in boolean := false; up_s int; v_labels text;
+begin
+  if arr is not null and jsonb_typeof(arr) = 'string' then arr := (arr #>> '{}')::jsonb; end if;
+  if arr is null or jsonb_typeof(arr) <> 'array' then status := 'ok'; return next; return; end if;
+  for sh in select value from jsonb_array_elements(arr) loop
+    if coalesce(sh ->> 'start', '') !~ '^\d{1,2}:\d{2}' then continue; end if;
+    s := split_part(sh ->> 'start', ':', 1)::int * 60 + split_part(sh ->> 'start', ':', 2)::int;
+    d := null;
+    if coalesce(sh ->> 'end', '') ~ '^\d{1,2}:\d{2}' then
+      e := split_part(sh ->> 'end', ':', 1)::int * 60 + split_part(sh ->> 'end', ':', 2)::int;
+      d := e - s; if d <= 0 then d := d + 1440; end if;
+    end if;
+    -- kechagi tungi smena hali davom etmoqda
+    if d is not null and s + d > 1440 and v_hm < s + d - 1440
+       and (jsonb_typeof(sh -> 'days') <> 'array' or jsonb_array_length(sh -> 'days') = 0
+            or exists (select 1 from jsonb_array_elements_text(sh -> 'days') x(v) where btrim(v) = ((v_dow + 6) % 7)::text)) then
+      v_in := true;
+    end if;
+    if jsonb_typeof(sh -> 'days') = 'array' and jsonb_array_length(sh -> 'days') > 0
+       and not exists (select 1 from jsonb_array_elements_text(sh -> 'days') x(v) where btrim(v) = v_dow::text) then
+      continue;
+    end if;
+    v_any := true;
+    v_labels := concat_ws(', ', v_labels, (sh ->> 'start') || coalesce('–' || nullif(sh ->> 'end', ''), ''));
+    w_end := s + coalesce(d, 240);
+    if v_hm >= s and v_hm < w_end then v_in := true;
+    elsif v_hm < s and (up_s is null or s < up_s) then up_s := s;
+    end if;
+  end loop;
+  if v_in or not v_any then status := 'ok'; return next; return; end if;
+  if up_s is not null then
+    if up_s - v_hm <= p_early_limit then status := 'ok'; return next; return; end if;
+    status := 'too_early';
+    earliest := lpad(((up_s - p_early_limit) / 60)::text, 2, '0') || ':' || lpad(((up_s - p_early_limit) % 60)::text, 2, '0');
+    shift_label := lpad((up_s / 60)::text, 2, '0') || ':' || lpad((up_s % 60)::text, 2, '0');
+    return next; return;
+  end if;
+  status := 'over'; shift_label := v_labels; return next;
+end $$;
+
+-- =============================================
+-- "KECH QOLYAPSIZ" ESLATMASI (Web Push) — smena boshlanishiga 5 daqiqa qolganda
+-- =============================================
+-- Xodim o'z qurilmasini push uchun ro'yxatdan o'tkazadi
+create or replace function public.save_push_subscription(p_endpoint text, p_p256dh text, p_auth text, p_ua text) returns void
+language plpgsql security definer set search_path = public as $$
+declare v_staff uuid := public.my_staff_id();
+begin
+  if v_staff is null then return; end if;   -- faqat (muzlatilmagan) xodimlar uchun
+  if coalesce(p_endpoint, '') !~ '^https://' or coalesce(p_p256dh, '') = '' or coalesce(p_auth, '') = '' then raise exception 'BAD_SUBSCRIPTION'; end if;
+  insert into push_subscriptions (staff_id, endpoint, p256dh, auth, user_agent)
+  values (v_staff, p_endpoint, p_p256dh, p_auth, left(p_ua, 300))
+  on conflict (endpoint) do update set staff_id = excluded.staff_id, p256dh = excluded.p256dh, auth = excluded.auth,
+    user_agent = excluded.user_agent, created_at = now();
+end $$;
+
+create or replace function public.delete_push_subscription(p_endpoint text) returns void
+language sql security definer set search_path = public as $$
+  delete from push_subscriptions where endpoint = p_endpoint and staff_id = public.my_staff_id()
+$$;
+
+-- Hozir eslatma kerak bo'lgan xodimlarni aniqlaydi va belgilab qo'yadi (qayta yuborilmaydi).
+-- Shart: smena (yoki ruxsat bilan surilgan boshlanish) 0..p_minutes daqiqada boshlanadi, xodim shu smena uchun
+-- "Keldim" qilmagan, ochiq sessiyasi yo'q, kelmaslikka ruxsati yo'q, muzlatilmagan.
+create or replace function public.claim_shift_reminders(p_minutes int default 5)
+returns table (staff_id uuid, staff_name text, shift_start text, minutes_left int, penalty_enabled boolean,
+               endpoint text, p256dh text, auth text)
+language plpgsql security definer set search_path = public as $$
+declare
+  v_now timestamp := now() at time zone 'Asia/Tashkent';
+  v_date date := (now() at time zone 'Asia/Tashkent')::date;
+  v_hm int := extract(hour from (now() at time zone 'Asia/Tashkent'))::int * 60 + extract(minute from (now() at time zone 'Asia/Tashkent'))::int;
+  v_dow int := extract(dow from (now() at time zone 'Asia/Tashkent'))::int;
+  v_early int; s staff; arr jsonb; sh jsonb; st int; d int; eff int; u int; pm attendance_permits; v_label text;
+begin
+  select early_checkin_minutes into v_early from penalty_settings where id = 1;
+  for s in select * from staff x where not x.frozen loop
+    arr := s.shifts;
+    if arr is not null and jsonb_typeof(arr) = 'string' then arr := (arr #>> '{}')::jsonb; end if;
+    continue when arr is null or jsonb_typeof(arr) <> 'array';
+    continue when exists (select 1 from absence_permits ap where ap.staff_id = s.id and not ap.cancelled
+                          and v_date between ap.date_from and ap.date_to);
+    select * into pm from attendance_permits p where p.staff_id = s.id and p.permit_date = v_date and not p.cancelled
+     order by p.created_at desc limit 1;
+    for sh in select value from jsonb_array_elements(arr) loop
+      continue when coalesce(sh ->> 'start', '') !~ '^\d{1,2}:\d{2}';
+      continue when jsonb_typeof(sh -> 'days') = 'array' and jsonb_array_length(sh -> 'days') > 0
+        and not exists (select 1 from jsonb_array_elements_text(sh -> 'days') x(v) where btrim(v) = v_dow::text);
+      st := split_part(sh ->> 'start', ':', 1)::int * 60 + split_part(sh ->> 'start', ':', 2)::int;
+      d := null;
+      if coalesce(sh ->> 'end', '') ~ '^\d{1,2}:\d{2}' then
+        d := split_part(sh ->> 'end', ':', 1)::int * 60 + split_part(sh ->> 'end', ':', 2)::int - st;
+        if d <= 0 then d := d + 1440; end if;
+      end if;
+      eff := st;
+      if pm.id is not null then
+        u := extract(hour from pm.allowed_until)::int * 60 + extract(minute from pm.allowed_until)::int;
+        if u > st and u < st + coalesce(d, 240) then eff := u; end if;
+      end if;
+      continue when eff - v_hm < 0 or eff - v_hm > p_minutes;
+      -- shu smena uchun "Keldim" qilinganmi (erta kelish oralig'idan beri) yoki sessiya ochiqmi
+      continue when exists (select 1 from attendance a where a.staff_id = s.id and a.type = 'checkin' and not a.deleted
+                            and a.time >= (v_date + make_interval(mins => st - coalesce(v_early, 120))) at time zone 'Asia/Tashkent');
+      continue when public.session_is_open(
+        (select a from attendance a where a.staff_id = s.id and not a.deleted order by a.time desc limit 1), s.shifts);
+      v_label := lpad((eff / 60)::text, 2, '0') || ':' || lpad((eff % 60)::text, 2, '0');
+      insert into shift_reminders (staff_id, reminder_date, shift_start) values (s.id, v_date, v_label)
+      on conflict do nothing;
+      continue when not found;
+      return query
+        select s.id, s.name, v_label, eff - v_hm, s.penalty_enabled, ps.endpoint, ps.p256dh, ps.auth
+          from push_subscriptions ps where ps.staff_id = s.id;
+    end loop;
+  end loop;
+end $$;
+
+-- Cron har daqiqada chaqiradi: eslatma kerak bo'lsa — Edge Function'ga yuboradi (push jo'natish uchun)
+create or replace function public.send_shift_reminders() returns int
+language plpgsql security definer set search_path = public as $$
+declare v_rows jsonb; v_secret text; v_url text;
+begin
+  select coalesce(jsonb_agg(to_jsonb(r)), '[]'::jsonb) into v_rows from public.claim_shift_reminders(5) r;
+  if jsonb_array_length(v_rows) = 0 then return 0; end if;
+  select value into v_secret from app_config where key = 'cron_secret';
+  select value into v_url from app_config where key = 'functions_url';
+  perform net.http_post(
+    url := v_url || '/shift-reminders',
+    body := jsonb_build_object('reminders', v_rows),
+    headers := jsonb_build_object('Content-Type', 'application/json', 'x-cron-secret', v_secret));
+  return jsonb_array_length(v_rows);
 end $$;
 
 -- Xodim "Keldim"/"Ketdim": GPS, filial, tartib, kechikish va jarima SERVERDA hisoblanadi.
@@ -1021,6 +1254,7 @@ declare
   s staff; b branches; v_last attendance; rec attendance;
   v_today date := (now() at time zone 'Asia/Tashkent')::date;
   v_open boolean; v_late int := 0; v_shift int; v_pen jsonb; v_frz jsonb; v_pu text; v_pc text;
+  v_early int; w record;
 begin
   select * into s from staff where user_id = auth.uid();
   if not found then raise exception 'NOT_STAFF' using errcode = '42501'; end if;
@@ -1028,15 +1262,21 @@ begin
   if p_type not in ('checkin', 'checkout') then raise exception 'BAD_TYPE'; end if;
   if p_lat is null or p_lng is null then raise exception 'NO_GPS'; end if;
 
-  perform public.close_my_stale_session();
+  -- Unutilgan eski sessiya faqat yangi "Keldim" oldidan yopiladi. "Ketdim" bosilganda yopilmaydi —
+  -- aks holda xodim o'z sessiyasini yopa olmay "Avval Keldim qiling" xatosini olardi.
+  if p_type = 'checkin' then perform public.close_my_stale_session(); end if;
   perform pg_advisory_xact_lock(hashtext('att:' || s.id::text));
 
   select * into v_last from attendance where staff_id = s.id and not deleted order by time desc limit 1;
-  v_open := v_last.id is not null and v_last.type = 'checkin'
-            and (v_last.time at time zone 'Asia/Tashkent')::date = v_today;
+  v_open := public.session_is_open(v_last, s.shifts);
 
   if p_type = 'checkin' then
     if v_open then raise exception 'ALREADY_IN'; end if;
+    -- Juda erta yoki smena tugagandan keyin "Keldim" qabul qilinmaydi
+    select early_checkin_minutes into v_early from penalty_settings where id = 1;
+    select * into w from public.checkin_window(s.shifts, now(), coalesce(v_early, 120));
+    if w.status = 'too_early' then raise exception 'TOO_EARLY|%|%', w.earliest, w.shift_label; end if;
+    if w.status = 'over' then raise exception 'SHIFT_OVER|%', w.shift_label; end if;
     select * into b from branches where id = p_branch_id;
   else
     if not v_open then raise exception 'NOT_IN'; end if;
@@ -1223,7 +1463,8 @@ begin
   foreach f in array array[
     'app_role()', 'is_admin()', 'admin_can(text)', 'admin_can_any(text[])', 'my_staff_id()', 'whoami()',
     'update_my_name(text)', 'set_admin_permissions(uuid,jsonb)', 'set_staff_penalty(uuid,boolean)',
-    'close_my_stale_session()', 'staff_check(text,float8,float8,uuid)',
+    'close_my_stale_session()', 'staff_check(text,float8,float8,uuid)', 'my_open_session()',
+    'save_push_subscription(text,text,text,text)', 'delete_push_subscription(text)',
     'admin_add_attendance(uuid,uuid,text,timestamptz,text)', 'can_see_task(uuid)',
     'grant_permit(uuid,date,text,text)', 'cancel_permit(uuid)', 'delete_attendance(uuid,text)',
     'add_manual_penalty(uuid,numeric,text)', 'run_absences(date)', 'grant_absence(uuid,date,date,text)', 'cancel_absence(uuid)',
@@ -1239,6 +1480,8 @@ begin
   revoke all on function public.do_cancel_penalty(uuid, text) from public, anon, authenticated;
   revoke all on function public.check_freeze(uuid) from public, anon, authenticated;
   revoke all on function public.process_absences(date) from public, anon, authenticated;
+  revoke all on function public.claim_shift_reminders(int) from public, anon, authenticated;
+  revoke all on function public.send_shift_reminders() from public, anon, authenticated;
 end $$;
 
 -- =============================================
@@ -1254,6 +1497,10 @@ alter table penalty_settings enable row level security;
 alter table penalties        enable row level security;
 alter table attendance_permits enable row level security;
 alter table absence_permits enable row level security;
+-- Quyidagilarga klientdan to'g'ridan-to'g'ri kirish yo'q (siyosat yo'q) — faqat server funksiyalari
+alter table push_subscriptions enable row level security;
+alter table shift_reminders enable row level security;
+alter table app_config enable row level security;
 
 -- Oldingi siyosatlarni tozalash
 do $$
@@ -1352,10 +1599,23 @@ where not exists (select 1 from app_tags);
 -- ("Could not find the function ... in the schema cache" xatosining oldini oladi)
 -- =============================================
 -- =============================================
+-- BAZA VERSIYASI — ilova (app.js dagi DB_SCHEMA_VERSION) shu bilan solishtiradi
+-- Faylga yangi jadval/funksiya qo'shilsa, raqamni oshiring
+-- =============================================
+create or replace function public.schema_version() returns int
+language sql immutable as $$ select 27 $$;
+grant execute on function public.schema_version() to anon, authenticated;
+
+-- =============================================
 -- AVTOMATIK KELMAGANLIK TEKSHIRUVI: har kuni 23:30 (Toshkent) = 18:30 UTC
 -- pg_cron yoqilmagan bo'lsa: Supabase Dashboard → Integrations → Cron → Enable, so'ng shu faylni qayta ishga tushiring.
 -- Shungacha admin "Muammoli" bo'limidagi tugma bilan o'tgan kunni qo'lda hisoblata oladi.
 -- =============================================
+do $$ begin
+  create extension if not exists pg_net;
+exception when others then
+  raise notice 'pg_net yoqilmadi (%). Push eslatmalar serverdan yuborilmaydi.', sqlerrm;
+end $$;
 do $$ begin
   create extension if not exists pg_cron;
 exception when others then
@@ -1364,6 +1624,10 @@ end $$;
 do $$ begin
   if exists (select 1 from pg_extension where extname = 'pg_cron') then
     perform cron.unschedule(jobid) from cron.job where jobname = 'jony-absences';
+    perform cron.unschedule(jobid) from cron.job where jobname = 'jony-shift-reminders';
+    if exists (select 1 from pg_extension where extname = 'pg_net') then
+      perform cron.schedule('jony-shift-reminders', '* * * * *', $job$select public.send_shift_reminders()$job$);
+    end if;
     perform cron.schedule('jony-absences', '30 18 * * *',
       $job$select public.process_absences((now() at time zone 'Asia/Tashkent')::date)$job$);
   end if;

@@ -1,5 +1,5 @@
 // JONY KIDS Service Worker — network-first (yangilanish darhol ko'rinadi)
-const CACHE = 'jony-kids-v15';
+const CACHE = 'jony-kids-v17';
 const ASSETS = ['./', './index.html', './app.js', './styles.css', './manifest.json', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', e => {
@@ -62,9 +62,10 @@ self.addEventListener('fetch', e => {
 self.addEventListener('push', e => {
   let data = { title: 'JONY KIDS', body: 'Yangi bildirishnoma' };
   try { if (e.data) data = e.data.json(); } catch (_) {}
-  e.waitUntil(self.registration.showNotification(data.title, {
-    body: data.body, icon: './icon-192.png', badge: './icon-192.png', vibrate: [100, 50, 100]
-  }));
+  const opts = { body: data.body, icon: './icon-192.png', badge: './icon-192.png', vibrate: [200, 100, 200], data: { url: data.url || './' } };
+  // "Kech qolyapsiz" eslatmasi: bir xil tag — ilova ichidagi eslatma bilan takrorlanmaydi, ekranda qoladi
+  if (data.tag) { opts.tag = data.tag; opts.renotify = true; opts.requireInteraction = true; }
+  e.waitUntil(self.registration.showNotification(data.title, opts));
 });
 
 self.addEventListener('notificationclick', e => {
