@@ -176,7 +176,7 @@ function initialsOf(name) { return String(name || '?').split(' ').filter(Boolean
 // ============================================================
 // STATE
 // ============================================================
-const APP_VERSION = 'upg 29';
+const APP_VERSION = 'upg 30';
 // Ilova talab qiladigan baza versiyasi (supabase_setup.sql dagi schema_version() bilan bir xil)
 const DB_SCHEMA_VERSION = 27;
 let currentUser = null;
@@ -3306,14 +3306,6 @@ document.querySelectorAll('.modal-overlay').forEach(ov => {
 window.addEventListener('DOMContentLoaded', () => {
   // Temani darhol qo'llash (login ekranida ham to'g'ri ko'rinsin)
   if (localStorage.getItem('theme') === 'dark') document.body.classList.add('dark');
-  // YANGI CRM'GA O'TILDI (2026-11-16): faqat yo'naltiruvchi oyna (index.html → #crm-screen).
-  // Login, sessiya, davomat va taymerlar ishga tushirilmaydi. Bu qurilmaning push obunasi o'chiriladi —
-  // "Ishga kech qolyapsiz" eslatmalari endi kelmaydi. Service worker yangi versiyalarni olishi uchun qoladi.
-  if (document.body.classList.contains('crm-only')) {
-    removePush();
-    registerServiceWorker();
-    return;
-  }
   // Tizim versiyasi
   const vl = document.getElementById('app-version-label');
   if (vl) vl.textContent = APP_VERSION;
